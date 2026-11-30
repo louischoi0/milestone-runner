@@ -1,0 +1,21 @@
+[Unit]
+Description=milestone runner: web UI, JSON API and origin/dev sync (127.0.0.1:8740)
+Wants=milestone-runner-store.service
+After=milestone-runner-store.service network-online.target
+
+[Service]
+WorkingDirectory=/home/ukjin/workspaces/orchestration
+Environment=RUNNER_STORE_PORT=15440 RUNNER_WEB_HOST=127.0.0.1 RUNNER_WEB_PORT=8740
+# Optional: RUNNER_API_KEY=... (required before binding a non-loopback address).
+EnvironmentFile=-%h/.config/milestone-runner/web.env
+ExecStart=/home/ukjin/workspaces/orchestration/.venv/bin/python -m runner serve
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/ukjin/bench-runs/orchestration/runtime
+
+[Install]
+WantedBy=default.target

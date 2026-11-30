@@ -1,0 +1,14 @@
+[Unit]
+Description=milestone runner: kdbs v3.5.2 store (127.0.0.1:15440)
+
+[Service]
+ExecStart=/home/ukjin/bench-runs/orchestration/kdbs-v3.5.2/build/kds_server \
+    /home/ukjin/bench-runs/orchestration/runtime/store/runner.db \
+    --config /home/ukjin/workspaces/orchestration/deploy/kds-store.conf \
+    --log-dir /home/ukjin/bench-runs/orchestration/runtime/store --log-file kds.log
+# SIGTERM is the clean shutdown: a final checkpoint.
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

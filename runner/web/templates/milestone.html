@@ -1,0 +1,87 @@
+{% extends "base.html" %}
+{% block title %}{{ m.key }} · Milestone runner{% endblock %}
+{% set blob = github ~ '/blob/' ~ snap.commit ~ '/' %}
+{% block body %}
+<p class="crumb"><a href="/">Board</a> / {{ m.key }}</p>
+<h1><span class="mid">{{ m.key }}</span> {{ m.title }}</h1>
+<div class="badges big">
+  <span class="pill s-{{ m.eff_status }}">{{ m.eff_status }}</span>
+  {% if m.status_conflict %}<span class="badge conflict">register {{ m.status }} · header {{ m.header_status }}</span>{% endif %}
+  {% if m.stages_planned %}<span class="badge">{{ m.stages_landed }} / {{ m.stages_planned }} stages landed</span>{% endif %}
+  {% if m.open_items %}<span class="badge wait">{{ m.open_items }} open item{{ 's' if m.open_items != 1 }}</span>{% endif %}
+</div>
+
+<dl class="facts">
+  <div><dt>written</dt><dd>{{ m.written }}</dd></div>
+  <div><dt>opened</dt><dd>{{ m.opened }}</dd></div>
+  <div><dt>closed</dt><dd>{{ m.closed }}</dd></div>
+  <div><dt>landed</dt><dd>{% if m.landed and m.landed not in ('-', 'n/a') %}<a href="{{ github }}/commit/{{ m.landed|replace('`','') }}"><code>{{ m.landed|replace('`','') }}</code></a>{% else %}{{ m.landed }}{% endif %}</dd></div>
+  <div><dt>tag</dt><dd>{{ m.tag }}</dd></div>
+  <div><dt>last</dt><dd>{{ m.last }}</dd></div>
+</dl>
+<p class="links">
+  {% if m.order_path %}<a href="{{ blob }}{{ m.order_path }}">Work order on GitHub</a>{% endif %}
+  <a href="{{ blob }}instructions/milestones.md#L{{ m.reg_line }}">Register row</a>
+  {% if m.header_line %}<a href="{{ blob }}{{ m.order_path }}#L{{ m.header_line }}">Status header</a>{% endif %}
+</p>
+
+<h2>Stages</h2>
+{% if stages %}
+<ol class="timeline">
+  {% for s in stages %}
+  <li class="{{ 'landed' if s.landed else 'planned' }}">
+    <div class="tl-head">
+      <a href="{{ blob }}{{ m.order_path }}#L{{ s.line }}"><b>{{ s.sid }}</b></a>
+      <span class="pill {{ 'ok' if s.landed else '' }}">{{ 'landed' if s.landed else 'planned' }}</span>
+      {% if not s.planned %}<span class="badge conflict">not in Stages</span>{% endif %}
+      {% if s.landed_commit %}<a href="{{ github }}/commit/{{ s.landed_commit }}"><code>{{ s.landed_commit|short }}</code></a>{% endif %}
+      {% if s.log_line %}<a class="muted" href="{{ blob }}{{ m.order_path }}#L{{ s.log_line }}">log</a>{% endif %}
+    </div>
+    <div class="tl-title">{{ s.title }}</div>
+  </li>
+  {% endfor %}
+</ol>
+{% else %}
+<p class="muted">No stages parsed.</p>
+{% endif %}
+
+<h2>Operator items</h2>
+{% if items %}
+<div class="table-wrap">
+<table class="items">
+  <thead><tr><th>item</th><th>state</th><th>question</th><th>mark</th></tr></thead>
+  <tbody>
+  {% for i in items %}
+  <tr>
+    <td><a href="{{ blob }}{{ m.order_path }}#L{{ i.line }}">{{ i.iid }}</a></td>
+    <td><span class="pill st-{{ i.state }}">{{ i.state }}</span></td>
+    <td>{{ i.text }}</td>
+    <td class="muted">{{ i.mark }}</td>
+  </tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+{% else %}
+<p class="muted">No operator items parsed.</p>
+{% endif %}
+
+{% if problems %}
+<h2>Parse problems</h2>
+<ul class="list">
+  {% for p in problems %}
+  <li><span class="badge parse">{{ p.section }}</span> <a href="/issues/{{ p.id }}">{{ p.title }}</a>
+    {% if p.line %}<a class="muted" href="{{ blob }}{{ p.path }}#L{{ p.line }}">line {{ p.line }}</a>{% endif %}</li>
+  {% endfor %}
+</ul>
+{% endif %}
+
+{% if gaps %}
+<h2>Known gaps naming {{ m.mid }}</h2>
+<ul class="list">
+  {% for g in gaps %}
+  <li><a href="{{ blob }}{{ g.path }}#L{{ g.line }}">{{ g.title }}</a> <span class="muted">{{ g.section }}</span></li>
+  {% endfor %}
+</ul>
+{% endif %}
+{% endblock %}

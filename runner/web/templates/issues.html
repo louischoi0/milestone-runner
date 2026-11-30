@@ -1,0 +1,34 @@
+{% extends "base.html" %}
+{% block title %}Issues · Milestone runner{% endblock %}
+{% set blob = github ~ '/blob/' ~ snap.commit ~ '/' %}
+{% block body %}
+<h1>Issues</h1>
+<nav class="tabs">
+  <a href="/issues" class="{{ 'on' if not type }}">all <span class="count">{{ counts.values()|sum }}</span></a>
+  {% for t in types %}
+  <a href="/issues?type={{ t }}{% if mfilter %}&m={{ mfilter }}{% endif %}" class="{{ 'on' if type == t }}">{{ t }} <span class="count">{{ counts[t] }}</span></a>
+  {% endfor %}
+</nav>
+{% if mfilter %}<p class="muted">Milestone {{ mfilter }} · <a href="/issues{% if type %}?type={{ type }}{% endif %}">clear</a></p>{% endif %}
+{% if type in ('review', 'gate') %}<p class="muted">Review findings and gate failures come from runs, which start at R1.</p>{% endif %}
+{% if rows %}
+<ul class="list issues">
+  {% for r in rows %}
+  <li>
+    <div class="issue-head">
+      <span class="badge t-{{ r.type }}">{{ r.type }}</span>
+      {% if r.mkey %}<a class="mid" href="/m/{{ r.mkey }}">{{ r.mkey }}</a>{% endif %}
+      {% if r.type == 'parse' %}<a href="/issues/{{ r.id }}">{{ r.title }}</a>{% else %}<span>{{ r.title }}</span>{% endif %}
+    </div>
+    <div class="issue-src muted">
+      {% if r.type == 'store' %}{{ r.section }} · {{ r.path }}{% if r.line %}:{{ r.line }}{% endif %}
+      {% else %}<a href="{{ blob }}{{ r.path }}{% if r.line %}#L{{ r.line }}{% endif %}">{{ r.path }}{% if r.line %}:{{ r.line }}{% endif %}</a>
+      {% if r.section %} · {{ r.section }}{% endif %}{% endif %}
+    </div>
+  </li>
+  {% endfor %}
+</ul>
+{% else %}
+<p class="muted">Nothing of this type.</p>
+{% endif %}
+{% endblock %}

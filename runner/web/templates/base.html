@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{% block title %}Milestone runner{% endblock %}</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="/">Milestone runner</a>
+  <nav>
+    <a href="/" class="{{ 'on' if request.url.path == '/' }}">Board</a>
+    <a href="/issues" class="{{ 'on' if request.url.path.startswith('/issues') }}">Issues</a>
+  </nav>
+</header>
+{% if sync and sync.last_error %}
+<div class="banner err">Sync failed: {{ sync.last_error }}</div>
+{% endif %}
+<main>
+{% block body %}{% endblock %}
+</main>
+<footer>
+  {% if snap %}
+  <span>origin/{{ branch }} at <a href="{{ github }}/commit/{{ snap.commit }}"><code>{{ snap.commit|short }}</code></a></span>
+  <span>parsed {{ snap.parsed_at.strftime('%Y-%m-%d %H:%M:%S') }} UTC</span>
+  {% endif %}
+  {% if sync and sync.last_fetch_at %}<span>fetched {{ sync.last_fetch_at.strftime('%H:%M:%S') }} UTC</span>{% endif %}
+  <span>store: kdbs v3.5.2</span>
+</footer>
+{% if snap %}
+<script>
+(function () {
+  if (!window.EventSource) return;
+  var es = new EventSource('/events');
+  es.addEventListener('snapshot', function () { location.reload(); });
+})();
+</script>
+{% endif %}
+</body>
+</html>

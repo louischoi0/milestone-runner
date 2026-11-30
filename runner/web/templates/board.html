@@ -1,0 +1,43 @@
+{% extends "base.html" %}
+{% block title %}Board · Milestone runner{% endblock %}
+{% macro card(m) %}
+<a class="card" href="/m/{{ m.key }}" data-key="{{ m.key }}" data-status="{{ m.status }}">
+  <div class="card-head">
+    <span class="mid">{{ m.key }}</span>
+    {% if m.stages_planned %}<span class="prog">{{ m.stages_landed }} / {{ m.stages_planned }}</span>{% endif %}
+  </div>
+  <div class="card-title">{{ m.title }}</div>
+  {% if m.stages_planned %}
+  <div class="bar"><i style="width: {{ (100 * m.stages_landed / m.stages_planned)|round|int if m.stages_planned else 0 }}%"></i></div>
+  {% endif %}
+  <div class="badges">
+    {% if m.eff_status in ('open','paused','written','branch-only') and m.open_items %}<span class="badge wait">{{ m.open_items }} open item{{ 's' if m.open_items != 1 }}</span>{% endif %}
+    {% if m.problems %}<span class="badge parse">parse</span>{% endif %}
+    {% if m.status_conflict %}<span class="badge conflict" title="register: {{ m.status }}; order header: {{ m.header_status }}">header {{ m.header_status }}</span>{% endif %}
+    {% if m.eff_status != m.status %}<span class="badge conflict">register {{ m.status }}</span>{% endif %}
+    <span class="date">{{ m.last }}</span>
+  </div>
+</a>
+{% endmacro %}
+{% block body %}
+<section class="summary">
+  <div><b>{{ total }}</b><span>milestones</span></div>
+  <div><b>{{ not_closed }}</b><span>not closed</span></div>
+  <div><b>{{ waiting }}</b><span>with open items</span></div>
+  <div><b>{{ snap.problems }}</b><span>parse problems</span></div>
+</section>
+
+{% for status, ms in groups.items() if ms %}
+  {% if status in closed_groups %}
+  <details class="group">
+    <summary><h2>{{ status }} <span class="count">{{ ms|length }}</span></h2></summary>
+    <div class="cards">{% for m in ms %}{{ card(m) }}{% endfor %}</div>
+  </details>
+  {% else %}
+  <section class="group">
+    <h2>{{ status }} <span class="count">{{ ms|length }}</span></h2>
+    <div class="cards">{% for m in ms %}{{ card(m) }}{% endfor %}</div>
+  </section>
+  {% endif %}
+{% endfor %}
+{% endblock %}

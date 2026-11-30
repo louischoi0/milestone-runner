@@ -1,0 +1,16 @@
+{% extends "base.html" %}
+{% block title %}Issue · Milestone runner{% endblock %}
+{% set blob = github ~ '/blob/' ~ snap.commit ~ '/' %}
+{% block body %}
+<p class="crumb"><a href="/issues">Issues</a> / {{ r.type }}</p>
+<h1>{{ r.title }}</h1>
+<p>
+  {% if r.mkey %}<a class="mid" href="/m/{{ r.mkey }}">{{ r.mkey }}</a> · {% endif %}
+  <a href="{{ blob }}{{ r.path }}{% if r.line %}#L{{ r.line }}{% endif %}">{{ r.path }}{% if r.line %}:{{ r.line }}{% endif %}</a>
+  {% if r.section %} · {{ r.section }}{% endif %}
+</p>
+{% if raw %}
+<h2>Section text as parsed</h2>
+<pre class="raw">{{ raw }}</pre>
+{% endif %}
+{% endblock %}

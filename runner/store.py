@@ -1,0 +1,405 @@
+"""③ State store on a dedicated kdbs v3.5.z server, over KWP/1.
+
+The store is an index of the repository plus (from R1) the run log
+(N1). Each parse of a commit is written as a *snapshot*: rows keyed
+`snap << 24 | n`, so a snapshot is one key range and is visible once its
+`parse_run` row exists (written last). Older snapshots are deleted and
+purged, keeping `keep` of them.
+
+What kdbs v3.5.2 refuses, and how this layer copes, measured on the
+store's own build (each is recorded as an `issue` of type `store`):
+
+- A text parameter containing `'` cannot be bound
+  (protocol.md §C_BIND). Text is stored with `%` and `'` percent-escaped
+  and decoded on read.
+- One value may hold at most 8144 bytes. Long text is split into
+  `text_chunk` rows of at most CHUNK_BYTES each.
+- A deleted key cannot be inserted again until a PURGE. Keys are never
+  reused: each snapshot takes the next number.
+- `NOW()` is refused in an INSERT value; the runner supplies timestamps.
+"""
+
+from __future__ import annotations
+
+import re
+import struct
+import threading
+from datetime import datetime, timezone
+from typing import Any, Iterable, Optional
+
+from . import kwp
+from .parser import Snapshot
+
+SNAP_SHIFT = 24
+CHUNK_BYTES = 4000
+MAX_VALUE_BYTES = 8000
+
+# table -> column DDL. The first column is the int64 tuple key.
+SCHEMA: dict[str, str] = {
+    "parse_run": "id int64, commit varchar(48), parsed_at timestamp, milestones int32, "
+                 "stages int32, items int32, gaps int32, problems int32, duration_ms int64",
+    "milestone": "id int64, key varchar(16), mid varchar(16), ordinal int32, reg_line int32, "
+                 "status varchar(24), header_status varchar(24) NULL, eff_status varchar(24), "
+                 "status_conflict bool, last varchar(16), written varchar(16), opened varchar(16), "
+                 "closed varchar(16), landed varchar(48), tag varchar(48), title varchar(256), "
+                 "order_path varchar(128) NULL, header_line int32, stages_planned int32, "
+                 "stages_landed int32, open_items int32, items int32, problems int32",
+    "stage": "id int64, mkey varchar(16), ordinal int32, sid varchar(32), title varchar(256), "
+             "line int32, planned bool, landed bool, landed_commit varchar(48) NULL, log_line int32 NULL",
+    "item": "id int64, mkey varchar(16), iid varchar(32), kind varchar(16), text varchar(256), "
+            "line int32, state varchar(16), mark varchar(128)",
+    "issue": "id int64, type varchar(16), title varchar(256), path varchar(128), line int32, "
+             "mkey varchar(16) NULL, section varchar(128), detail varchar(64)",
+    "text_chunk": "id int64, owner varchar(64), part int32, body varchar(4096)",
+    # R1+ tables (§3.3), created now so later steps add no DDL to a live store.
+    "run": "id int64, mkey varchar(16), sid varchar(32), session_id varchar(64), "
+           "worktree varchar(128), started_at timestamp, ended_at timestamp NULL, "
+           "outcome varchar(32), cost decimal(12,6), turns int32",
+    "event": "id int64, run int64, seq int64, part int32, body varchar(4096)",
+    "approval": "id int64, run int64 NULL, ask varchar(512), answer varchar(256) NULL, "
+                "who varchar(64) NULL, asked_at timestamp, answered_at timestamp NULL",
+}
+SNAPSHOT_TABLES = ("milestone", "stage", "item", "issue", "text_chunk")
+
+# Store limits found on v3.5.2, reported as issues of type `store` (N1a).
+STORE_FINDINGS = [
+    ("A text parameter containing a single quote cannot be bound; the runner percent-escapes ' and %",
+     "docs/spec/protocol.md", 88),
+    ("A value over 8144 bytes is refused (values spanning pages unsupported); long text is chunked",
+     "docs/rules/rule-fixed-length-tuple.md", 0),
+    ("A deleted tuple key cannot be inserted again before a PURGE; snapshot keys are never reused",
+     "manual/sql/sql.md", 213),
+]
+
+_ESC = re.compile(r"%(25|27)")
+_SECRET = re.compile(
+    r"(ghp_[A-Za-z0-9]{20,}|gh[ousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
+    r"sk-ant-[A-Za-z0-9_\-]{10,}|sk-[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|xox[abpr]-[A-Za-z0-9\-]{10,})")
+
+
+def mask_secrets(text: str) -> str:
+    """N6: tokens and keys are masked before storage."""
+    return _SECRET.sub(lambda m: m.group(0)[:4] + "…[masked]", text)
+
+
+def escape(text: str) -> str:
+    return text.replace("%", "%25").replace("'", "%27")
+
+
+def unescape(text: str) -> str:
+    return _ESC.sub(lambda m: "%" if m.group(1) == "25" else "'", text)
+
+
+def fit(text: str, limit: int = MAX_VALUE_BYTES) -> str:
+    """Truncates `text` so its escaped UTF-8 form fits one value."""
+    out, size = [], 0
+    for ch in text:
+        n = len(escape(ch).encode())
+        if size + n > limit - 4:
+            out.append("…")
+            break
+        out.append(ch)
+        size += n
+    return "".join(out)
+
+
+def chunks(text: str, limit: int = CHUNK_BYTES) -> list[str]:
+    parts, cur, size = [], [], 0
+    for ch in text:
+        n = len(escape(ch).encode())
+        if size + n > limit:
+            parts.append("".join(cur))
+            cur, size = [], 0
+        cur.append(ch)
+        size += n
+    if cur or not parts:
+        parts.append("".join(cur))
+    return parts
+
+
+def micros(dt: datetime) -> int:
+    return int(dt.timestamp() * 1_000_000)
+
+
+# ---- parameter encoders ----------------------------------------------------
+
+def p_int(v: int, oid: int = kwp.T_INT64):
+    fmt = {kwp.T_INT8: "<b", kwp.T_INT16: "<h", kwp.T_INT32: "<i", kwp.T_INT64: "<q"}[oid]
+    return (oid, 0, struct.pack(fmt, v))
+
+
+def p_text(v: Optional[str]):
+    if v is None:
+        return (kwp.T_VARCHAR, 0, None)
+    return (kwp.T_VARCHAR, 0, escape(mask_secrets(v)).encode())
+
+
+def p_bool(v: bool):
+    return (kwp.T_BOOL, 0, struct.pack("<B", 1 if v else 0))
+
+
+def p_ts(dt: Optional[datetime]):
+    if dt is None:
+        return (kwp.T_TIMESTAMP, 0, None)
+    return (kwp.T_TIMESTAMP, 0, struct.pack("<q", micros(dt)))
+
+
+class StoreError(RuntimeError):
+    pass
+
+
+def _decode(fields: list[dict], raw_rows: list[list[Optional[bytes]]]) -> list[dict[str, Any]]:
+    out = []
+    for raw in raw_rows:
+        row: dict[str, Any] = {}
+        for f, v in zip(fields, raw):
+            oid = f["type_oid"]
+            if v is None:
+                row[f["name"]] = None
+            elif oid in (kwp.T_INT8, kwp.T_INT16, kwp.T_INT32, kwp.T_INT64):
+                row[f["name"]] = int.from_bytes(v, "little", signed=True)
+            elif oid == kwp.T_BOOL:
+                row[f["name"]] = v != b"\x00"
+            elif oid in (kwp.T_VARCHAR, kwp.T_CHAR):
+                row[f["name"]] = unescape(v.decode("utf-8", errors="replace"))
+            elif oid == kwp.T_TIMESTAMP:
+                us = int.from_bytes(v, "little", signed=True)
+                row[f["name"]] = datetime.fromtimestamp(us / 1_000_000, tz=timezone.utc)
+            else:
+                row[f["name"]] = kwp.render_value(f, v)
+        out.append(row)
+    return out
+
+
+class Store:
+    """One KWP connection, serialised by a lock (the web threads and the
+    sync thread share it). Reconnects once on a dropped connection."""
+
+    def __init__(self, host: str, port: int, timeout: float = 10.0):
+        self.host, self.port, self.timeout = host, port, timeout
+        self._conn: Optional[kwp.Connection] = None
+        self._lock = threading.RLock()
+
+    # -- connection --------------------------------------------------------
+
+    def _connect(self) -> kwp.Connection:
+        if self._conn is None:
+            try:
+                self._conn = kwp.Connection(self.host, self.port, timeout=self.timeout,
+                                            client_name="milestone-runner")
+            except OSError as e:
+                raise StoreError(f"kdbs store at {self.host}:{self.port} unreachable: {e}") from e
+        return self._conn
+
+    def close(self) -> None:
+        with self._lock:
+            if self._conn is not None:
+                try:
+                    self._conn.close()
+                finally:
+                    self._conn = None
+
+    def execute(self, sql: str, params: Optional[list] = None) -> tuple[list[dict], int]:
+        with self._lock:
+            for attempt in (0, 1):
+                conn = self._connect()
+                try:
+                    fields, rows, _tag, affected = conn.execute(sql, params)
+                    return _decode(fields, rows), affected
+                except kwp.KwpError as e:
+                    raise StoreError(f"{e} [sql: {sql[:200]}]") from e
+                except (OSError, ConnectionError):
+                    self._conn = None
+                    if attempt:
+                        raise
+        raise AssertionError("unreachable")
+
+    def query(self, sql: str, params: Optional[list] = None) -> list[dict]:
+        return self.execute(sql, params)[0]
+
+    def ping(self) -> bool:
+        try:
+            self.query("SELECT count(*) FROM parse_run")
+            return True
+        except Exception:
+            return False
+
+    # -- schema ------------------------------------------------------------
+
+    def tables(self) -> set[str]:
+        return {r["name"] for r in self.query("SELECT name FROM sys.tables")}
+
+    def ensure_schema(self) -> list[str]:
+        have = self.tables()
+        made = []
+        for name, cols in SCHEMA.items():
+            if name not in have:
+                self.execute(f"CREATE TABLE {name} ({cols}) BTREE")
+                made.append(name)
+        return made
+
+    # -- snapshots ---------------------------------------------------------
+
+    def _max_id(self, table: str) -> int:
+        rows = self.query(f"SELECT max(id) AS m FROM {table}")
+        v = rows[0].get("m") if rows else None
+        return int(v) if v not in (None, "NULL") else 0
+
+    def next_snap(self) -> int:
+        top = self._max_id("parse_run")
+        for t in SNAPSHOT_TABLES:
+            top = max(top, self._max_id(t) >> SNAP_SHIFT)
+        return top + 1
+
+    @staticmethod
+    def snap_range(snap: int) -> tuple[int, int]:
+        return snap << SNAP_SHIFT, ((snap + 1) << SNAP_SHIFT) - 1
+
+    def latest(self) -> Optional[dict]:
+        rows = self.query("SELECT id, commit, parsed_at, milestones, stages, items, gaps, problems, "
+                          "duration_ms FROM parse_run ORDER BY id DESC LIMIT 1")
+        return rows[0] if rows else None
+
+    def write_snapshot(self, snap_data: Snapshot, duration_ms: int = 0) -> int:
+        snap = self.next_snap()
+        base, _ = self.snap_range(snap)
+        n = 0
+
+        def nid() -> int:
+            nonlocal n
+            n += 1
+            if n >= 1 << SNAP_SHIFT:
+                raise StoreError("snapshot exceeds its key range")
+            return base + n
+
+        def insert(table: str, cols: str, rows: Iterable[list]) -> None:
+            ncols = cols.count(",") + 1
+            placeholder = "(" + ", ".join("?" * ncols) + ")"
+            batch: list[list] = []
+            for r in rows:
+                batch.append(r)
+                if len(batch) == 64:
+                    self._insert_batch(table, cols, placeholder, batch)
+                    batch = []
+            if batch:
+                self._insert_batch(table, cols, placeholder, batch)
+
+        ms = snap_data.milestones
+        I32 = kwp.T_INT32
+        insert("milestone",
+               "id, key, mid, ordinal, reg_line, status, header_status, eff_status, status_conflict, "
+               "last, written, opened, closed, landed, tag, title, order_path, header_line, "
+               "stages_planned, stages_landed, open_items, items, problems",
+               ([p_int(nid()), p_text(m.key), p_text(m.mid), p_int(m.ordinal, I32), p_int(m.line, I32),
+                 p_text(m.status), p_text(m.header_status), p_text(m.effective_status),
+                 p_bool(m.status_conflict), p_text(m.last), p_text(m.written), p_text(m.opened),
+                 p_text(m.closed), p_text(m.landed), p_text(m.tag), p_text(fit(m.title)),
+                 p_text(m.order_path), p_int(m.header_line, I32), p_int(m.stages_planned, I32),
+                 p_int(m.stages_landed, I32), p_int(m.open_items, I32), p_int(len(m.items), I32),
+                 p_int(len(m.problems), I32)] for m in ms))
+        insert("stage", "id, mkey, ordinal, sid, title, line, planned, landed, landed_commit, log_line",
+               ([p_int(nid()), p_text(m.key), p_int(k + 1, I32), p_text(s.sid), p_text(fit(s.title)),
+                 p_int(s.line, I32), p_bool(s.planned), p_bool(s.landed), p_text(s.landed_commit),
+                 (kwp.T_INT32, 0, None) if s.log_line is None else p_int(s.log_line, I32)]
+                for m in ms for k, s in enumerate(m.stages)))
+        insert("item", "id, mkey, iid, kind, text, line, state, mark",
+               ([p_int(nid()), p_text(m.key), p_text(i.iid), p_text(i.kind), p_text(fit(i.text)),
+                 p_int(i.line, I32), p_text(i.state), p_text(fit(i.mark))]
+                for m in ms for i in m.items))
+
+        issues: list[list] = []
+        chunk_rows: list[list] = []
+        for g in snap_data.gaps:
+            issues.append([p_int(nid()), p_text("gap"), p_text(fit(g.title)),
+                           p_text("docs/inflight/known-gaps.md"), p_int(g.line, I32),
+                           p_text(g.owner), p_text(fit(g.section, 2000)), p_text("")])
+        for m in ms:
+            if m.effective_status not in ("open", "paused", "written", "branch-only"):
+                continue
+            for i in m.items:
+                if i.kind == "Q" and i.state == "open":
+                    issues.append([p_int(nid()), p_text("item"), p_text(fit(f"{i.iid}: {i.text}")),
+                                   p_text(m.order_path or ""), p_int(i.line, I32), p_text(m.key),
+                                   p_text(""), p_text(i.state)])
+        for p in snap_data.all_problems():
+            iid = nid()
+            issues.append([p_int(iid), p_text("parse"), p_text(fit(p.message)), p_text(p.path),
+                           p_int(p.line, I32), p_text(p.key), p_text(p.kind), p_text("")])
+            if p.raw:
+                for k, body in enumerate(chunks(p.raw)):
+                    chunk_rows.append([p_int(nid()), p_text(f"issue:{iid}"), p_int(k, I32), p_text(body)])
+        for title, path, line in STORE_FINDINGS:
+            issues.append([p_int(nid()), p_text("store"), p_text(title), p_text(path),
+                           p_int(line, I32), p_text(None), p_text("kdbs v3.5.2"), p_text("")])
+        insert("issue", "id, type, title, path, line, mkey, section, detail", issues)
+        insert("text_chunk", "id, owner, part, body", chunk_rows)
+
+        counts = (len(ms), sum(len(m.stages) for m in ms), sum(len(m.items) for m in ms),
+                  len(snap_data.gaps), len(snap_data.all_problems()))
+        self.execute("INSERT INTO parse_run (id, commit, parsed_at, milestones, stages, items, gaps, "
+                     "problems, duration_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                     [p_int(snap), p_text(snap_data.commit), p_ts(datetime.now(timezone.utc)),
+                      *[p_int(c, I32) for c in counts], p_int(duration_ms)])
+        return snap
+
+    def _insert_batch(self, table: str, cols: str, placeholder: str, batch: list[list]) -> None:
+        sql = f"INSERT INTO {table} ({cols}) VALUES " + ", ".join([placeholder] * len(batch))
+        self.execute(sql, [v for row in batch for v in row])
+
+    def prune(self, keep: int) -> int:
+        """Deletes every snapshot older than the newest `keep` and purges
+        the deleted rows. Returns the number of rows deleted."""
+        runs = self.query("SELECT id FROM parse_run ORDER BY id DESC")
+        if len(runs) <= keep:
+            return 0
+        cutoff = runs[keep - 1]["id"]
+        lo, _ = self.snap_range(cutoff)
+        deleted = 0
+        for t in SNAPSHOT_TABLES:
+            deleted += self.execute(f"DELETE FROM {t} WHERE id < ?", [p_int(lo)])[1]
+        deleted += self.execute("DELETE FROM parse_run WHERE id < ?", [p_int(cutoff)])[1]
+        for t in (*SNAPSHOT_TABLES, "parse_run"):
+            try:
+                self.execute(f"PURGE FROM {t} WHERE keyidentity >= 1")
+            except StoreError:
+                pass  # space reclaim only; a refusal leaves dead rows, not wrong answers
+        return deleted
+
+    # -- reads -------------------------------------------------------------
+
+    def _in_snap(self, table: str, snap: int, cols: str, where: str = "", params: Optional[list] = None,
+                 order: str = "id") -> list[dict]:
+        lo, hi = self.snap_range(snap)
+        sql = f"SELECT {cols} FROM {table} WHERE id BETWEEN ? AND ?"
+        if where:
+            sql += f" AND {where}"
+        sql += f" ORDER BY {order}"
+        return self.query(sql, [p_int(lo), p_int(hi), *(params or [])])
+
+    def milestones(self, snap: int) -> list[dict]:
+        return self._in_snap("milestone", snap, "*", order="ordinal")
+
+    def milestone(self, snap: int, key: str) -> Optional[dict]:
+        rows = self._in_snap("milestone", snap, "*", "key = ?", [p_text(key)])
+        return rows[0] if rows else None
+
+    def stages(self, snap: int, mkey: str) -> list[dict]:
+        return self._in_snap("stage", snap, "*", "mkey = ?", [p_text(mkey)], order="ordinal")
+
+    def items(self, snap: int, mkey: str) -> list[dict]:
+        return self._in_snap("item", snap, "*", "mkey = ?", [p_text(mkey)], order="line")
+
+    def issues(self, snap: int, type_: Optional[str] = None, mkey: Optional[str] = None) -> list[dict]:
+        where, params = [], []
+        if type_:
+            where.append("type = ?")
+            params.append(p_text(type_))
+        if mkey:
+            where.append("mkey = ?")
+            params.append(p_text(mkey))
+        return self._in_snap("issue", snap, "*", " AND ".join(where), params)
+
+    def text(self, snap: int, owner: str) -> str:
+        rows = self._in_snap("text_chunk", snap, "part, body", "owner = ?", [p_text(owner)], order="part")
+        return "".join(r["body"] for r in rows)
+
