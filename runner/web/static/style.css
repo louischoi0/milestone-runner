@@ -202,3 +202,5 @@ button[disabled] { opacity: 0.5; cursor: not-allowed; }
 .small { font-size: 0.78rem; }
 
 .timeline li.now::before { background: var(--warn-bg); border-color: var(--open); }
+
+.badge.model { background: var(--chip); color: var(--written); font-family: ui-monospace, Menlo, monospace; }

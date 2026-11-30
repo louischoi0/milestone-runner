@@ -44,6 +44,7 @@
           <span class="pill run-{{ a.state }}">{{ a.state }}</span>
           <span class="badge">{{ 'scheduler' if sched.current and sched.current.run_id == a.id else 'go ahead' }}</span>
           {% if a.auto_gate %}<span class="badge wait">auto gate</span>{% endif %}
+          <span class="badge model" title="asked for: {{ a.model or 'default' }}">{{ a.model_used or a.model or 'default' }}</span>
           <a href="/runs/{{ a.id }}">run →</a></li>
         {% endfor %}
       </ul>
@@ -65,7 +66,8 @@
         {% for i in sched.queued %}
         <li><a class="mid" href="/m/{{ i.mkey }}">{{ i.mkey }}</a> {{ titles.get(i.mkey, '')[:60] }}
           <span class="muted">· {{ 'whole milestone' if i.scope == 'ALL' else i.scope }}</span>
-          {% if i.auto_gate %}<span class="badge wait">auto gate</span>{% endif %}</li>
+          {% if i.auto_gate %}<span class="badge wait">auto gate</span>{% endif %}
+          <span class="badge model">{{ i.model or 'default' }}</span></li>
         {% endfor %}
       </ol>
       {% else %}<p class="muted">Nothing queued.</p>{% endif %}

@@ -79,6 +79,13 @@ SCHEMA: dict[str, str] = {
                   "worktree varchar(256) NULL, run_id int64 NULL, started_at timestamp, last_seen timestamp, "
                   "ended_at timestamp NULL, note varchar(256) NULL",
 }
+# Columns added to live tables later: a spare slot each (SPARE 8), nullable,
+# a string at most varchar(16) (sql.md, ALTER TABLE ... ADD COLUMN).
+ADDED_COLUMNS = [
+    ("run", "model", "varchar(16) NULL"),         # the model asked for; NULL = the CLI's default
+    ("run", "model_used", "varchar(16) NULL"),    # the model the session reported at its start
+    ("queue_item", "model", "varchar(16) NULL"),
+]
 SNAPSHOT_TABLES = ("milestone", "stage", "item", "issue", "text_chunk")
 
 # Store limits found on v3.5.2, reported as issues of type `store` (N1a).
@@ -287,6 +294,12 @@ class Store:
                 spare = " SPARE 8" if name in self.RUN_TABLES else ""   # room for ADD COLUMN later
                 self.execute(f"CREATE TABLE {name} ({cols}) BTREE{spare}")
                 made.append(name)
+        for table, col, ddl in ADDED_COLUMNS:       # columns added after a table was made
+            try:
+                self.query(f"SELECT {col} FROM {table} LIMIT 1")
+            except StoreError:
+                self.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
+                made.append(f"{table}.{col}")
         return made
 
     # -- snapshots ---------------------------------------------------------
@@ -464,10 +477,15 @@ class Store:
              p_dec(None), (kwp.T_INT32, 0, None), p_int(0), p_int(0, kwp.T_INT32),
              p_bool(bool(r.get("auto_gate")))])
 
+    def run_set_model(self, run_id: int, model: Optional[str], used: Optional[str] = None) -> None:
+        self.execute("UPDATE run SET model = ?, model_used = ? WHERE id = ?",
+                     [p_text(model), p_text(used), p_int(run_id)])
+
     def run_update(self, run_id: int, **f) -> None:
         enc = {"session_id": p_text, "state": p_text, "outcome": lambda v: p_text(None if v is None else fit(v, 700)),
                "ended_at": p_ts, "cost": p_dec, "turns": lambda v: p_int(v, kwp.T_INT32),
-               "events": p_int, "errors": lambda v: p_int(v, kwp.T_INT32), "auto_gate": p_bool}
+               "events": p_int, "errors": lambda v: p_int(v, kwp.T_INT32), "auto_gate": p_bool,
+               "model": p_text, "model_used": p_text}
         cols = [k for k in f if k in enc]
         if not cols:
             return
@@ -530,7 +548,7 @@ class Store:
 
     def queue_update(self, qid: int, **f) -> None:
         nul = lambda v: (kwp.T_INT64, 0, None) if v is None else p_int(v)
-        enc = {"state": p_text, "position": p_int, "run_id": nul, "resume_of": nul, "started_at": p_ts,
+        enc = {"model": p_text, "state": p_text, "position": p_int, "run_id": nul, "resume_of": nul, "started_at": p_ts,
                "ended_at": p_ts, "outcome": lambda v: p_text(None if v is None else fit(v, 700))}
         cols = [k for k in f if k in enc]
         if cols:

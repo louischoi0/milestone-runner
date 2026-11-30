@@ -10,6 +10,7 @@
   <div><dt>started</dt><dd>{{ r.started_at.strftime('%Y-%m-%d %H:%M:%S') }} UTC</dd></div>
   <div><dt>cost</dt><dd id="cost">{% if r.cost is not none %}${{ r.cost }}{% else %}—{% endif %}</dd></div>
   <div><dt>turns</dt><dd id="turns">{{ r.turns if r.turns is not none else '—' }}</dd></div>
+  <div><dt>model</dt><dd id="model">{{ r.model_used or '—' }}{% if r.model %} <span class="muted">(asked: {{ r.model }})</span>{% else %} <span class="muted">(default)</span>{% endif %}</dd></div>
   <div><dt>errors</dt><dd id="errors">{{ r.errors }}</dd></div>
   <div><dt>branch</dt><dd><code>{{ r.branch }}</code></dd></div>
   <div><dt>session</dt><dd><code id="session">{{ r.session_id or '—' }}</code></dd></div>
@@ -46,6 +47,11 @@
   <form id="resume-form">
     <label for="resume-text">Resume this session (starts a new run on the same session)</label>
     <textarea id="resume-text" rows="2" placeholder="Optional first prompt"></textarea>
+    <label>Model <select id="resume-model">
+      <option value="{{ r.model or '' }}" selected>as before — {{ r.model or 'default' }}</option>
+      <option value="">Default — {{ default_model }}</option>
+      {% for alias, label in model_aliases.items() %}<option value="{{ alias }}">{{ label }} — {{ alias }}</option>{% endfor %}
+    </select></label>
     <label class="switch inline"><input type="checkbox" id="resume-autogate" {{ 'checked' if r.auto_gate }}> <b>Auto gate</b></label>
     <div class="buttons"><button type="submit" class="primary">Resume</button></div>
   </form>

@@ -86,3 +86,14 @@ def test_auto_gate_prompt_and_end_markers():
     assert r2.finished_marker is None
     e._markers(r2, "STAGE DY-S1 landed")
     assert r2.finished_marker == "landed"
+
+
+
+def test_model_choice_is_an_alias_or_a_claude_id():
+    from runner.executor import check_model
+    assert check_model("") is None and check_model(None) is None
+    for ok in ("fable", "opus", "sonnet", "haiku", "claude-opus-5-5", "claude-fable-5-2", "claude-sonnet-5-5[1m]"):
+        assert check_model(ok) == ok
+    for bad in ("gpt-4", "opus; rm -rf /", "claude", "--model x"):
+        with pytest.raises(ValueError):
+            check_model(bad)

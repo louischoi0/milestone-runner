@@ -33,16 +33,18 @@ class FakeExecutor:
     runs: dict = field(default_factory=dict)
     started: list = field(default_factory=list)
     stopped: list = field(default_factory=list)
+    models: list = field(default_factory=list)
     n: int = 0
 
     def active_for(self, mkey):
         return next((r for r in self.runs.values() if r.mkey == mkey and r.state in
                      ("starting", "running", "waiting", "interrupted", "idle")), None)
 
-    async def start(self, *, mkey, mid, sid, order_path, note="", resume_of=None, auto_gate=False):
+    async def start(self, *, mkey, mid, sid, order_path, note="", resume_of=None, auto_gate=False, model=None):
         self.n += 1
         r = FakeRun(10_000 + self.n, mkey, sid, auto_gate)
         self.runs[r.id] = r
+        self.models.append(model)
         self.started.append((mkey, sid, auto_gate, resume_of and resume_of["id"]))
         return r
 
@@ -67,12 +69,14 @@ def test_one_flow_in_order_pause_on_failure_and_wait_for_go_ahead():
     sc = Scheduler(st, ex)
 
     async def flow():
-        a = await sc.enqueue(mkey="QA", mid="QA", scope="ALL", auto_gate=True, note="")
+        a = await sc.enqueue(mkey="QA", mid="QA", scope="ALL", auto_gate=True, note="", model="opus")
+        with pytest.raises(ValueError):
+            await sc.enqueue(mkey="QZ", mid="QZ", scope="ALL", auto_gate=False, note="", model="gpt-4")
         await sc.enqueue(mkey="QB", mid="QB", scope="ALL", auto_gate=False, note="")
         with pytest.raises(ValueError):
             await sc.enqueue(mkey="QA", mid="QA", scope="ALL", auto_gate=False, note="")
         await sc.tick()
-        assert ex.started == [("QA", "ALL", True, None)]
+        assert ex.started == [("QA", "ALL", True, None)] and ex.models == ["opus"]
         await sc.tick()                                  # QA still working: nothing new
         assert len(ex.started) == 1
         ra = next(iter(ex.runs.values()))
@@ -80,7 +84,7 @@ def test_one_flow_in_order_pause_on_failure_and_wait_for_go_ahead():
         await sc.tick()                                  # QA done, its session stopped
         assert ex.stopped == [ra.id] and st.queue_item(a["id"])["state"] == "done"
         await sc.tick()
-        assert ex.started[-1] == ("QB", "ALL", False, None)
+        assert ex.started[-1] == ("QB", "ALL", False, None) and ex.models[-1] is None
         rb = ex.runs[max(ex.runs)]
         rb.state = "idle"                                # waiting for the operator: the flow waits
         await sc.tick()

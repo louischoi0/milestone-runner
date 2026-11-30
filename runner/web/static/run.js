@@ -151,6 +151,7 @@
         setState(ev); return;
       case 'system':
         if (ev.subtype === 'init') {
+          if (ev.model) { var md = document.getElementById('model'); if (md) md.firstChild.textContent = ev.model + ' '; }
           li = el('li', 'ev meta', 'session started · ' + (ev.model || '') + ' · ' + (ev.cwd || ''));
         } else { return; }
         break;
@@ -197,7 +198,8 @@
   if (rf) rf.onsubmit = function (e) {
     e.preventDefault();
     post('/api/runs/' + id + '/resume', {text: document.getElementById('resume-text').value,
-      auto_gate: document.getElementById('resume-autogate').checked})
+      auto_gate: document.getElementById('resume-autogate').checked,
+      model: document.getElementById('resume-model').value})
       .then(function (j) { location.href = '/runs/' + j.run; });
   };
 })();

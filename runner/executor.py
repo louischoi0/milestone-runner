@@ -32,6 +32,21 @@ from .store import Store, mask_secrets
 log = logging.getLogger("runner.executor")
 
 ACTIVE_STATES = ("starting", "running", "waiting", "interrupted", "idle")
+
+# Model per run: an alias the CLI resolves to the newest of that family, or a
+# full model id. Empty means the CLI's default (~/.claude/settings.json).
+MODEL_ALIASES = {"fable": "Claude Fable (newest)", "opus": "Claude Opus (newest)",
+                 "sonnet": "Claude Sonnet (newest)", "haiku": "Claude Haiku (newest)"}
+_MODEL_ID = re.compile(r"claude-[a-z0-9]+(?:-[a-z0-9]+){1,4}(?:\[1m\])?")
+
+
+def check_model(model: Optional[str]) -> Optional[str]:
+    m = (model or "").strip()
+    if not m:
+        return None
+    if m in MODEL_ALIASES or _MODEL_ID.fullmatch(m):
+        return m
+    raise ValueError(f"unknown model {m!r}: one of {', '.join(MODEL_ALIASES)} or a full id like claude-opus-5-5")
 MAX_AUTO_CONTINUES = 40
 
 
@@ -74,6 +89,8 @@ class Run:
     turns: Optional[int] = None
     errors: int = 0
     auto_gate: bool = False
+    model: Optional[str] = None          # asked for; None = the CLI's default
+    model_used: Optional[str] = None     # what the session reported at its start
     auto_continues: int = 0
     finished_marker: Optional[str] = None     # "closed" / "landed" / "stopped: ..."
     ended_at: Optional[datetime] = None
@@ -90,6 +107,7 @@ class Run:
             "worktree": self.worktree, "session_id": self.session_id, "state": self.state,
             "outcome": self.outcome, "cost": self.cost, "turns": self.turns, "errors": self.errors,
             "auto_gate": self.auto_gate, "auto_continues": self.auto_continues,
+            "model": self.model, "model_used": self.model_used,
             "finished_marker": self.finished_marker,
             "started_at": self.started_at.isoformat(), "ended_at": self.ended_at and self.ended_at.isoformat(),
             "pending": [{"id": a.id, "tool": a.tool, "ask": a.ask, "reason": a.reason}
@@ -234,7 +252,9 @@ class Executor:
     # -- start / control -----------------------------------------------------
 
     async def start(self, *, mkey: str, mid: str, sid: str, order_path: str, note: str = "",
-                    resume_of: Optional[dict] = None, auto_gate: bool = False) -> Run:
+                    resume_of: Optional[dict] = None, auto_gate: bool = False,
+                    model: Optional[str] = None) -> Run:
+        model = check_model(model)
         busy = self.active_for(mkey)
         if busy is not None:
             raise RuntimeError(f"run {busy.id} is already active on {mkey}; its worktree takes one session at a time")
@@ -247,7 +267,7 @@ class Executor:
             prompt += "\n" + (AUTO_GATE_ON.format(run=run_id) if auto_gate else AUTO_GATE_OFF)
         else:
             prompt = build_prompt(mid, sid, order_path, str(wt), branch, note, auto_gate, run_id)
-        run = Run(id=run_id, auto_gate=auto_gate, mkey=mkey, mid=mid, sid=sid, order_path=order_path,
+        run = Run(id=run_id, auto_gate=auto_gate, model=model, mkey=mkey, mid=mid, sid=sid, order_path=order_path,
                   branch=branch, worktree=str(wt), prompt=prompt, started_at=datetime.now(timezone.utc),
                   resumed_from=resume_of["id"] if resume_of else None,
                   resume_session=resume_of["session_id"] if resume_of else None)
@@ -256,6 +276,7 @@ class Executor:
             "id": run.id, "mkey": mkey, "sid": sid, "branch": branch, "worktree": str(wt), "prompt": prompt,
             "session_id": run.resume_session, "resumed_from": run.resumed_from, "started_at": run.started_at,
             "state": run.state, "auto_gate": auto_gate})
+        await asyncio.to_thread(self.store.run_set_model, run.id, model)
         self.runs[run.id] = run
         run.task = asyncio.create_task(self._main(run), name=f"run-{run.id}")
         return run
@@ -375,6 +396,7 @@ class Executor:
             permission_mode="default",
             can_use_tool=self._can_use_tool(run),
             resume=run.resume_session,
+            model=run.model,
             max_turns=self.limits.max_turns,
             max_budget_usd=self.limits.max_budget_usd,
             cli_path=self.cli_path,
@@ -404,6 +426,13 @@ class Executor:
                                       ToolResultBlock, ToolUseBlock, UserMessage)
         if isinstance(msg, SystemMessage):
             if msg.subtype == "init":
+                used = msg.data.get("model")
+                if used and used != run.model_used:
+                    run.model_used = used
+                    try:
+                        await asyncio.to_thread(self.store.run_set_model, run.id, run.model, used)
+                    except Exception:
+                        log.exception("model not stored")
                 sid = msg.data.get("session_id")
                 if sid and sid != run.session_id:
                     await self._set(run, session_id=sid)
@@ -479,7 +508,8 @@ class Executor:
         try:
             await self._emit(run, "operator", text=run.prompt, first=True)
             await self._record(run, "session-start", branch=run.branch, worktree=run.worktree,
-                               note=f"runner run {run.id}" + (" (auto gate)" if run.auto_gate else ""))
+                               note=f"runner run {run.id}" + (" (auto gate)" if run.auto_gate else "")
+                               + f", model {run.model or 'default'}")
             async with ClaudeSDKClient(options=self._options(run)) as client:
                 await self._set(run, state="running")
                 await client.query(run.prompt)

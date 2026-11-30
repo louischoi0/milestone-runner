@@ -24,7 +24,7 @@ from ..config import Config
 from ..parser import NOT_CLOSED, STATUSES
 from ..store import Store, StoreError
 from ..sync import Syncer
-from ..executor import ACTIVE_STATES, ALL_STAGES, Executor
+from ..executor import ACTIVE_STATES, ALL_STAGES, MODEL_ALIASES, Executor, check_model
 from ..scheduler import Scheduler
 from ..msstate import EventError, MsState
 
@@ -40,6 +40,15 @@ ISSUE_TYPES = ("gap", "item", "parse", "store", "review", "gate")
 CLOSED_GROUPS = ("closed", "closed-narrow", "closed-paper", "abandoned")
 
 
+def default_model() -> str:
+    """The CLI's default model, for the form's first option."""
+    try:
+        data = json.loads((Path.home() / ".claude" / "settings.json").read_text())
+        return str(data.get("model") or "the CLI's default")
+    except Exception:
+        return "the CLI's default"
+
+
 def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start_sync: bool = True,
                executor: Optional[Executor] = None, scheduler: Optional[Scheduler] = None) -> FastAPI:
     if cfg.api_key is None and not cfg.web_is_loopback:
@@ -48,7 +57,8 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
     app = FastAPI(title="Milestone runner", docs_url=None, redoc_url=None, openapi_url=None)
     app.mount("/static", StaticFiles(directory=HERE / "static"), name="static")
     templates = Jinja2Templates(directory=HERE / "templates")
-    templates.env.globals.update(github=cfg.github_web, branch=cfg.branch)
+    templates.env.globals.update(github=cfg.github_web, branch=cfg.branch, model_aliases=MODEL_ALIASES,
+                                 default_model=default_model())
     ms = MsState(store)
     if executor is not None:
         executor.ms = ms
@@ -328,7 +338,8 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
 
     @app.post("/m/{key}/run")
     async def go_ahead(request: Request, key: str, sid: str = Form(..., max_length=32),
-                       note: str = Form("", max_length=4000), auto_gate: str = Form("off")):
+                       note: str = Form("", max_length=4000), auto_gate: str = Form("off"),
+                       model: str = Form("", max_length=64)):
         ex = need_executor()
         snap = snapshot()
         m = await asyncio.to_thread(store.milestone, snap["id"], key)
@@ -339,7 +350,9 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
             raise HTTPException(400, f"{sid} is not a stage of {key}")
         try:
             run = await ex.start(mkey=key, mid=m["mid"], sid=sid, order_path=m["order_path"], note=note,
-                                 auto_gate=auto_gate == "on")
+                                 auto_gate=auto_gate == "on", model=model)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
         except RuntimeError as e:
             raise HTTPException(409, str(e))
         return RedirectResponse(f"/runs/{run.id}", status_code=303)
@@ -351,7 +364,7 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
 
     @app.post("/m/{key}/queue")
     async def into_queue(key: str, sid: str = Form(..., max_length=32), note: str = Form("", max_length=4000),
-                         auto_gate: str = Form("off")):
+                         auto_gate: str = Form("off"), model: str = Form("", max_length=64)):
         sc = need_scheduler()
         snap = snapshot()
         m = await asyncio.to_thread(store.milestone, snap["id"], key)
@@ -361,7 +374,12 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
         if sid != ALL_STAGES and sid not in stages:
             raise HTTPException(400, f"{sid} is not a stage of {key}")
         try:
-            await sc.enqueue(mkey=key, mid=m["mid"], scope=sid, auto_gate=auto_gate == "on", note=note)
+            model = check_model(model)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        try:
+            await sc.enqueue(mkey=key, mid=m["mid"], scope=sid, auto_gate=auto_gate == "on", note=note,
+                             model=model)
         except ValueError as e:
             raise HTTPException(409, str(e))
         return RedirectResponse("/queue", status_code=303)
@@ -530,7 +548,10 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
         try:
             run = await ex.start(mkey=r["mkey"], mid=(m or {}).get("mid", r["mkey"].split(".")[0]), sid=r["sid"],
                                  order_path=(m or {}).get("order_path") or "", note=str(body.get("text", "")),
-                                 resume_of=r, auto_gate=bool(body.get("auto_gate", r.get("auto_gate"))))
+                                 resume_of=r, auto_gate=bool(body.get("auto_gate", r.get("auto_gate"))),
+                                 model=body.get("model") if "model" in body else r.get("model"))
+        except ValueError as e:
+            raise HTTPException(400, str(e))
         except RuntimeError as e:
             raise HTTPException(409, str(e))
         return {"ok": True, "run": run.id}

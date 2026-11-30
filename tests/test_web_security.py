@@ -113,8 +113,10 @@ def test_board_tags_queued_and_running_milestones():
 
     class Ex:
         def active_runs(self):
-            return [SimpleNamespace(mkey="WW", id=1, sid="ALL", state="running", auto_gate=False),
-                    SimpleNamespace(mkey="ZZ", id=2, sid="ALL", state="idle", auto_gate=True)]
+            return [SimpleNamespace(mkey="WW", id=1, sid="ALL", state="running", auto_gate=False,
+                                    model=None, model_used="claude-fable-5-2"),
+                    SimpleNamespace(mkey="ZZ", id=2, sid="ALL", state="idle", auto_gate=True,
+                                    model="opus", model_used=None)]
 
     cfg = dataclasses.replace(config_mod.load(), api_key=None, web_host="127.0.0.1")
     app = create_app(cfg, Store2(), None, start_sync=False, executor=Ex(), scheduler=Sched())
@@ -127,6 +129,7 @@ def test_board_tags_queued_and_running_milestones():
     assert "online" in panel and "In progress" in panel
     prog = panel.split("In progress")[1].split("Queue")[0]
     assert "WW" in prog and "go ahead" in prog and "ZZ" in prog and "scheduler" in prog
+    assert "claude-fable-5-2" in prog and "opus" in prog          # the model of each session in progress
     q = panel.split("<h3>Queue")[1]
     assert q.index("YY") < q.index("XX") and "auto gate" in q
 

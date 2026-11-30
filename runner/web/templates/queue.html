@@ -11,6 +11,7 @@
   {% if s.current %}
     <p>Running <a class="mid" href="/m/{{ s.current.mkey }}">{{ s.current.mkey }}</a> {{ scope(s.current) }}
       {% if s.current.auto_gate %}<span class="badge wait">auto gate</span>{% endif %}
+      <span class="badge model">{{ (cur_run.model_used if cur_run else None) or s.current.model or 'default' }}</span>
       — <a href="/runs/{{ s.current.run_id }}">run {{ s.current.run_id }}</a>{% if cur_run %}: {{ cur_run.state }}{% endif %}</p>
     {% if cur_run and cur_run.state in ('idle', 'waiting', 'interrupted') and not cur_run.finished_marker %}
       <p class="banner live">The run is waiting for you; the queue waits with it. <a href="/runs/{{ cur_run.id }}">Answer it →</a></p>
@@ -38,6 +39,7 @@
       <a class="mid" href="/m/{{ i.mkey }}">{{ i.mkey }}</a> <span>{{ titles.get(i.mkey, '')[:90] }}</span>
     </div>
     <div class="issue-src muted">{{ scope(i) }}{% if i.auto_gate %} · <span class="badge wait">auto gate</span>{% endif %}
+      · <span class="badge model">{{ i.model or 'default' }}</span>
       · added {{ i.added_at.strftime('%m-%d %H:%M') }}{% if i.resume_of %} · resumes run {{ i.resume_of }}{% endif %}
       {% if i.note %} · note: {{ i.note[:80] }}{% endif %}{% if i.outcome %} · {{ i.outcome }}{% endif %}</div>
     <div class="buttons small">

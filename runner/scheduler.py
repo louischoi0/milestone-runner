@@ -55,7 +55,10 @@ class Scheduler:
         items = self.store.queue_items()
         return (max((i["position"] for i in items), default=0)) + 1
 
-    async def enqueue(self, *, mkey: str, mid: str, scope: str, auto_gate: bool, note: str) -> dict:
+    async def enqueue(self, *, mkey: str, mid: str, scope: str, auto_gate: bool, note: str,
+                      model: Optional[str] = None) -> dict:
+        from .executor import check_model
+        model = check_model(model)
         async with self._lock:
             for i in await asyncio.to_thread(self.store.queue_items, ("queued", "running")):
                 if i["mkey"] == mkey and i["scope"] == scope:
@@ -65,6 +68,9 @@ class Scheduler:
                     "auto_gate": auto_gate, "note": note, "added_at": now(),
                     "position": await asyncio.to_thread(self._next_position)}
             await asyncio.to_thread(self.store.queue_insert, item)
+            if model:
+                await asyncio.to_thread(self.store.queue_update, qid, model=model)
+            item["model"] = model
         self._wake.set()
         return item
 
@@ -193,7 +199,8 @@ class Scheduler:
         try:
             run = await self.ex.start(mkey=item["mkey"], mid=m["mid"], sid=item["scope"],
                                       order_path=m["order_path"], note=item.get("note") or "",
-                                      resume_of=resume_row, auto_gate=bool(item["auto_gate"]))
+                                      resume_of=resume_row, auto_gate=bool(item["auto_gate"]),
+                                      model=item.get("model"))
         except Exception as e:
             await self._finish(item, "failed", f"could not start: {e}", pause=True)
             return

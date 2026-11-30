@@ -6,7 +6,7 @@
 {% if rows %}
 <div class="table-wrap">
 <table class="items">
-  <thead><tr><th>started</th><th>milestone</th><th>stage</th><th>state</th><th>duration</th><th>cost</th><th>turns</th><th>outcome</th></tr></thead>
+  <thead><tr><th>started</th><th>milestone</th><th>stage</th><th>state</th><th>model</th><th>duration</th><th>cost</th><th>turns</th><th>outcome</th></tr></thead>
   <tbody>
   {% for r in rows %}
   <tr>
@@ -14,6 +14,7 @@
     <td><a href="/runs?m={{ r.mkey }}">{{ r.mkey }}</a></td>
     <td>{{ 'whole milestone' if r.sid == 'ALL' else r.sid }}</td>
     <td><span class="pill run-{{ r.state }}">{{ r.state }}</span></td>
+    <td><span class="badge model">{{ r.model_used or r.model or 'default' }}</span></td>
     <td>{% if r.ended_at %}{{ ((r.ended_at - r.started_at).total_seconds() // 60)|int }} min{% else %}—{% endif %}</td>
     <td>{% if r.cost is not none %}${{ r.cost }}{% else %}—{% endif %}</td>
     <td>{{ r.turns if r.turns is not none else '—' }}</td>
