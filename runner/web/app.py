@@ -7,6 +7,7 @@ import asyncio
 import hashlib
 import json
 import hmac
+import logging
 import os
 import threading
 import time
@@ -28,6 +29,7 @@ from ..scheduler import Scheduler
 from ..msstate import EventError, MsState
 
 HERE = Path(__file__).parent
+log = logging.getLogger("runner.web")
 COOKIE = "runner_session"
 LOGIN_WINDOW_S, LOGIN_MAX_FAILS = 600, 10      # per client address
 SYNC_COOLDOWN_S = 30                             # between forced syncs
@@ -92,6 +94,21 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
                 hs.add(h.lower())
         return hs
 
+    def cross_origin(request: Request) -> Optional[str]:
+        """Why a state-changing request is cross-origin, or None. A browser's
+        Sec-Fetch-Site is the answer where it sends one; Origin is the
+        fallback. "null" (a browser hiding the origin) is decided by
+        Sec-Fetch-Site alone; a script without either header is not a
+        browser, and its API key is its authority."""
+        site = request.headers.get("sec-fetch-site")
+        if site is not None:
+            return None if site in ("same-origin", "none") else f"Sec-Fetch-Site: {site}"
+        origin = request.headers.get("origin")
+        if not origin or origin == "null":
+            return None if not origin else "Origin: null without Sec-Fetch-Site"
+        host = origin.split("://", 1)[-1].lower()
+        return None if host in same_origin_hosts(request) else f"Origin: {origin}"
+
     def is_https(request: Request) -> bool:
         return request.headers.get("x-forwarded-proto") == "https" or request.url.scheme == "https"
 
@@ -105,9 +122,10 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
                                     status_code=308)
         public = path == "/login" or path.startswith("/static/")
         if request.method not in ("GET", "HEAD", "OPTIONS"):
-            origin = request.headers.get("origin")
-            if origin and origin.split("://", 1)[-1].lower() not in same_origin_hosts(request):
-                return JSONResponse({"error": "cross-origin request refused"}, status_code=403)
+            why = cross_origin(request)
+            if why:
+                log.warning("refused %s %s: %s", request.method, path, why)
+                return JSONResponse({"error": f"cross-origin request refused ({why})"}, status_code=403)
         if not public and not authorised(request):
             if path.startswith("/api/") or path == "/events" or \
                     request.headers.get("accept", "").startswith("application/json"):
@@ -120,7 +138,7 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
         h["Content-Security-Policy"] = CSP
         h["X-Frame-Options"] = "DENY"
         h["X-Content-Type-Options"] = "nosniff"
-        h["Referrer-Policy"] = "no-referrer"
+        h["Referrer-Policy"] = "same-origin"     # no-referrer makes a browser send Origin: null
         h["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
         h["Cross-Origin-Opener-Policy"] = "same-origin"
         if is_https(request):

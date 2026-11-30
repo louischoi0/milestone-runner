@@ -52,7 +52,7 @@ def test_security_headers():
     assert "script-src 'self'" in h["content-security-policy"]
     assert h["x-frame-options"] == "DENY"
     assert h["x-content-type-options"] == "nosniff"
-    assert h["referrer-policy"] == "no-referrer"
+    assert h["referrer-policy"] == "same-origin"
     assert h["strict-transport-security"].startswith("max-age=")
     assert h["cache-control"] == "no-store"
 
@@ -140,3 +140,15 @@ def test_same_origin_post_behind_the_tunnel_is_accepted():
     assert r.status_code == 403
     r = c.post("/api/sync", headers={**h, "origin": "http://127.0.0.1:8740"})
     assert r.status_code != 403                       # the local address too
+
+
+def test_browser_form_post_with_origin_null_is_judged_by_sec_fetch_site():
+    c = client()
+    h = {"x-api-key": KEY, "host": "127.0.0.1:8740"}
+    assert c.post("/api/sync", headers={**h, "origin": "null", "sec-fetch-site": "same-origin"}).status_code != 403
+    assert c.post("/api/sync", headers={**h, "origin": "https://workflow.kdbs.dev",
+                                        "sec-fetch-site": "same-origin"}).status_code != 403
+    r = c.post("/api/sync", headers={**h, "origin": "https://evil.example", "sec-fetch-site": "cross-site"})
+    assert r.status_code == 403 and "cross-site" in r.json()["error"]
+    assert c.post("/api/sync", headers={**h, "sec-fetch-site": "same-site"}).status_code == 403
+    assert c.post("/api/sync", headers={**h, "origin": "null"}).status_code == 403
