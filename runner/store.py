@@ -60,6 +60,13 @@ SCHEMA: dict[str, str] = {
     "event": "id int64, run int64, seq int64, part int32, body varchar(4096)",
     "approval": "id int64, run int64, tool varchar(64), ask varchar(1024), reason varchar(256), "
                 "answer varchar(16) NULL, note varchar(512) NULL, asked_at timestamp, answered_at timestamp NULL",
+    # Work queue (scheduler). position orders the queued items; ids and
+    # positions are issued by the runner.
+    "queue_item": "id int64, mkey varchar(16), mid varchar(16), scope varchar(32), auto_gate bool, "
+                  "note varchar(1024), position int64, state varchar(16), run_id int64 NULL, "
+                  "resume_of int64 NULL, added_at timestamp, started_at timestamp NULL, "
+                  "ended_at timestamp NULL, outcome varchar(256) NULL",
+    "scheduler": "id int64, paused bool, updated_at timestamp",
 }
 SNAPSHOT_TABLES = ("milestone", "stage", "item", "issue", "text_chunk")
 
@@ -237,7 +244,7 @@ class Store:
     def tables(self) -> set[str]:
         return {r["name"] for r in self.query("SELECT name FROM sys.tables")}
 
-    RUN_TABLES = ("run", "event", "approval")
+    RUN_TABLES = ("run", "event", "approval", "queue_item", "scheduler")
 
     def ensure_schema(self) -> list[str]:
         have = self.tables()
@@ -487,6 +494,47 @@ class Store:
 
     def approvals(self, run_id: int) -> list[dict]:
         return self.query("SELECT * FROM approval WHERE run = ? ORDER BY id", [p_int(run_id)])
+
+    # -- work queue ----------------------------------------------------------
+
+    def queue_insert(self, q: dict) -> None:
+        self.execute("INSERT INTO queue_item (id, mkey, mid, scope, auto_gate, note, position, state, run_id, "
+                     "resume_of, added_at, started_at, ended_at, outcome) "
+                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                     [p_int(q["id"]), p_text(q["mkey"]), p_text(q["mid"]), p_text(q["scope"]),
+                      p_bool(q["auto_gate"]), p_text(fit(q.get("note") or "", 3000)), p_int(q["position"]),
+                      p_text(q.get("state", "queued")), (kwp.T_INT64, 0, None), (kwp.T_INT64, 0, None),
+                      p_ts(q["added_at"]), p_ts(None), p_ts(None), p_text(None)])
+
+    def queue_update(self, qid: int, **f) -> None:
+        nul = lambda v: (kwp.T_INT64, 0, None) if v is None else p_int(v)
+        enc = {"state": p_text, "position": p_int, "run_id": nul, "resume_of": nul, "started_at": p_ts,
+               "ended_at": p_ts, "outcome": lambda v: p_text(None if v is None else fit(v, 700))}
+        cols = [k for k in f if k in enc]
+        if cols:
+            self.execute("UPDATE queue_item SET " + ", ".join(f"{c} = ?" for c in cols) + " WHERE id = ?",
+                         [enc[c](f[c]) for c in cols] + [p_int(qid)])
+
+    def queue_items(self, states: Optional[tuple] = None) -> list[dict]:
+        rows = self.query("SELECT * FROM queue_item ORDER BY position, id")
+        return [r for r in rows if states is None or r["state"] in states]
+
+    def queue_item(self, qid: int) -> Optional[dict]:
+        rows = self.query("SELECT * FROM queue_item WHERE id = ?", [p_int(qid)])
+        return rows[0] if rows else None
+
+    def queue_delete(self, qid: int) -> None:
+        self.execute("DELETE FROM queue_item WHERE id = ?", [p_int(qid)])
+
+    def scheduler_paused(self) -> bool:
+        rows = self.query("SELECT paused FROM scheduler WHERE id = 1")
+        return bool(rows and rows[0]["paused"])
+
+    def scheduler_set(self, paused: bool, at: datetime) -> None:
+        if self.query("SELECT id FROM scheduler WHERE id = 1"):
+            self.execute("UPDATE scheduler SET paused = ?, updated_at = ? WHERE id = 1", [p_bool(paused), p_ts(at)])
+        else:
+            self.execute("INSERT INTO scheduler (id, paused, updated_at) VALUES (1, ?, ?)", [p_bool(paused), p_ts(at)])
 
     def text(self, snap: int, owner: str) -> str:
         rows = self._in_snap("text_chunk", snap, "part, body", "owner = ?", [p_text(owner)], order="part")

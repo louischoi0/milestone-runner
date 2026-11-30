@@ -20,9 +20,12 @@
 </a>
 {% endmacro %}
 {% block body %}
-{% if active %}
-<a class="banner live" href="/runs/{{ active.id }}">Run {{ active.id }}: {{ active.mkey }} {{ 'whole milestone' if active.sid == 'ALL' else active.sid }} is {{ active.state }} →</a>
+{% if sched %}
+<a class="banner {{ 'live' if sched.state == 'running' else 'muted-banner' }}" href="/queue">Scheduler {{ sched.state }}{% if sched.current %}: {{ sched.current.mkey }}{% endif %} · {{ sched.queued|length }} queued →</a>
 {% endif %}
+{% for a in active %}
+<a class="banner live" href="/runs/{{ a.id }}">Run {{ a.id }}: {{ a.mkey }} {{ 'whole milestone' if a.sid == 'ALL' else a.sid }} is {{ a.state }} →</a>
+{% endfor %}
 <section class="summary">
   <div><b>{{ total }}</b><span>milestones</span></div>
   <div><b>{{ not_closed }}</b><span>not closed</span></div>

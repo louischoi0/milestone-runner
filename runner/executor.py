@@ -6,7 +6,9 @@ rule-dev-branch.md). The operator can interrupt it, send it a prompt at any
 time, answer the approvals the policy holds, and stop it. Every message is
 kept in memory for the live view and written to the kdbs `event` table.
 
-One run at a time on the host (N2). Limits per run (N3): turns, cost, wall
+Several runs may be active at once (Go ahead does not wait for the
+scheduler), but at most one per milestone: a milestone has one worktree.
+Limits per run (N3): turns, cost, wall
 clock; exceeding one stops the turn and leaves the run waiting.
 """
 
@@ -191,9 +193,13 @@ class Executor:
                 n += 1
         return n
 
-    def active(self) -> Optional[Run]:
-        for r in self.runs.values():
-            if r.state in ACTIVE_STATES:
+    def active_runs(self) -> list[Run]:
+        return [r for r in self.runs.values() if r.state in ACTIVE_STATES]
+
+    def active_for(self, mkey: str) -> Optional[Run]:
+        """A milestone has one worktree, so at most one session per milestone."""
+        for r in self.active_runs():
+            if r.mkey == mkey:
                 return r
         return None
 
@@ -228,8 +234,9 @@ class Executor:
 
     async def start(self, *, mkey: str, mid: str, sid: str, order_path: str, note: str = "",
                     resume_of: Optional[dict] = None, auto_gate: bool = False) -> Run:
-        if self.active() is not None:
-            raise RuntimeError(f"run {self.active().id} is active; one run at a time (N2)")
+        busy = self.active_for(mkey)
+        if busy is not None:
+            raise RuntimeError(f"run {busy.id} is already active on {mkey}; its worktree takes one session at a time")
         await asyncio.to_thread(self._init_ids)
         branch, wt = await asyncio.to_thread(self.prepare_worktree, mid)
         run_id = int(time.time() * 1000)

@@ -179,3 +179,16 @@ ol.log { list-style: none; padding: 0; margin: 0; }
 .switch { display: flex; gap: 8px; align-items: flex-start; font-size: 0.85rem; color: var(--muted); }
 .switch input { width: auto; margin-top: 3px; }
 .switch.inline { align-items: center; margin-left: auto; color: var(--ink); }
+
+/* work queue */
+.sched-head { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+.pill.sched-running { background: var(--warn-bg); color: var(--open); }
+.pill.sched-paused { background: var(--err-bg); color: var(--err); }
+.pill.sched-waiting, .pill.sched-idle { background: var(--chip); color: var(--muted); }
+.pill.q-done { background: var(--ok-bg); color: var(--ok); }
+.pill.q-failed, .pill.q-stopped { background: var(--err-bg); color: var(--err); }
+.pill.q-removed { background: var(--chip); color: var(--muted); }
+.buttons.small button { padding: 2px 10px; font-size: 0.85rem; }
+ol.list.queue li { display: grid; gap: 4px; }
+.banner.muted-banner { display: block; margin: 0 0 12px; border-radius: 8px; background: var(--chip); color: var(--muted); }
+button[disabled] { opacity: 0.5; cursor: not-allowed; }

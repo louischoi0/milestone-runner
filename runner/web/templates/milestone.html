@@ -29,9 +29,12 @@
 <section class="panel go">
   <h2>Run a stage</h2>
   {% if active %}
-    <p>Run <a href="/runs/{{ active.id }}">{{ active.id }}</a> ({{ active.mkey }} {{ active.sid }}) is {{ active.state }}.
-       One run at a time on this host.</p>
-  {% else %}
+    <p class="banner live">Run <a href="/runs/{{ active.id }}">{{ active.id }}</a> on {{ m.key }} is {{ active.state }}.
+       This milestone's worktree takes one session at a time.</p>
+  {% endif %}
+  {% for q in queued %}
+    <p class="muted">In the <a href="/queue">queue</a>: {{ 'whole milestone' if q.scope == 'ALL' else q.scope }} · {{ q.state }}{% if q.auto_gate %} · auto gate{% endif %}</p>
+  {% endfor %}
   <form method="post" action="/m/{{ m.key }}/run" class="go-form">
     <label>Scope
       <select name="sid" required>
@@ -40,19 +43,22 @@
       </select>
     </label>
     <label>Note to the session (optional)
-      <textarea name="note" rows="3" maxlength="4000" placeholder="Anything to add to the fixed stage prompt"></textarea>
+      <textarea name="note" rows="3" maxlength="4000" placeholder="Anything to add to the fixed prompt"></textarea>
     </label>
-    <p class="muted">Starts Claude Code in <code>~/workspaces/ckdbs/.claude/worktrees/wf-{{ m.mid|lower }}</code> on branch
-      <code>wf-{{ m.mid|lower }}</code> (cut from origin/dev), in workflow mode on this order. A whole-milestone run works the stages in order on that branch, stops at every operator item and failed gate, and stops at the land step of the close; a single-stage run stops at that stage's land step.
-      Pushes to main and force pushes are refused; a push other than to <code>wf-{{ m.mid|lower }}</code> waits for your approval.</p>
     <label class="switch"><input type="checkbox" name="auto_gate" value="on">
       <span><b>Auto gate</b> — on: where the order or the rules need the operator's decision (an unmarked item, a rule change),
-      the session adopts CLA's proposal, records it as adopted under auto gate, and runs to the end of the milestone, including the
-      merge into dev and the push of dev at the close. Off: it stops and waits for you. Either way: no push to main, no force push,
+      the session adopts CLA's proposal, records it as adopted under auto gate, and runs to the end, including the merge into
+      dev and the push of dev at the close. Off: it stops and waits for you. Either way: no push to main, no force push,
       failed gates are fixed rather than passed, and host-level commands still wait for you.</span></label>
-    <button type="submit" class="primary">Go ahead</button>
+    <p class="muted">The session works in <code>~/workspaces/ckdbs/.claude/worktrees/wf-{{ m.mid|lower }}</code> on branch
+      <code>wf-{{ m.mid|lower }}</code> (cut from origin/dev), in workflow mode on this order.
+      <b>Go ahead</b> opens it now, whatever the queue is doing. <b>Into queue</b> adds it to the work queue; the scheduler
+      runs queued milestones one at a time, in order.</p>
+    <div class="buttons">
+      <button type="submit" class="primary" {{ 'disabled' if active }}>Go ahead</button>
+      {% if can_queue %}<button type="submit" formaction="/m/{{ m.key }}/queue">Into queue</button>{% endif %}
+    </div>
   </form>
-  {% endif %}
   {% if runs %}
   <h3>Runs</h3>
   <ul class="list">

@@ -1,0 +1,71 @@
+{% extends "base.html" %}
+{% block title %}Queue · Milestone runner{% endblock %}
+{% macro scope(i) %}{{ 'whole milestone' if i.scope == 'ALL' else i.scope }}{% endmacro %}
+{% block body %}
+<h1>Work queue</h1>
+<section class="panel" id="sched" data-paused="{{ 'yes' if s.paused else 'no' }}">
+  <div class="sched-head">
+    <span class="pill sched-{{ s.state }}">scheduler {{ s.state }}</span>
+    {% if s.paused %}<button id="resume" class="primary">Resume scheduler</button>{% else %}<button id="pause">Pause scheduler</button>{% endif %}
+  </div>
+  {% if s.current %}
+    <p>Running <a class="mid" href="/m/{{ s.current.mkey }}">{{ s.current.mkey }}</a> {{ scope(s.current) }}
+      {% if s.current.auto_gate %}<span class="badge wait">auto gate</span>{% endif %}
+      — <a href="/runs/{{ s.current.run_id }}">run {{ s.current.run_id }}</a>{% if cur_run %}: {{ cur_run.state }}{% endif %}</p>
+    {% if cur_run and cur_run.state in ('idle', 'waiting', 'interrupted') and not cur_run.finished_marker %}
+      <p class="banner live">The run is waiting for you; the queue waits with it. <a href="/runs/{{ cur_run.id }}">Answer it →</a></p>
+    {% endif %}
+  {% elif s.waiting_on %}
+    <p class="muted">{{ s.waiting_on }}</p>
+  {% elif s.paused %}
+    <p class="muted">Paused: nothing new starts. A failed or stopped item pauses the scheduler; resume it to go on.</p>
+  {% elif not s.queued %}
+    <p class="muted">The queue is empty. Add a milestone from its page with <b>Into queue</b>.</p>
+  {% endif %}
+  {% if s.last_error %}<p class="banner err">{{ s.last_error }}</p>{% endif %}
+  <p class="muted">One flow: the scheduler runs the head of the queue, and starts the next when that run writes its end
+    marker (<code>MILESTONE &lt;id&gt; closed</code>, or <code>STAGE &lt;id&gt; landed</code> for a one-stage item).
+    A run that stops, fails or ends with <code>stopped</code> pauses the scheduler.</p>
+</section>
+
+<h2>Queued <span class="count">{{ s.queued|length }}</span></h2>
+{% if s.queued %}
+<ol class="list queue">
+  {% for i in s.queued %}
+  <li data-id="{{ i.id }}">
+    <div class="issue-head">
+      <b>{{ loop.index }}.</b>
+      <a class="mid" href="/m/{{ i.mkey }}">{{ i.mkey }}</a> <span>{{ titles.get(i.mkey, '')[:90] }}</span>
+    </div>
+    <div class="issue-src muted">{{ scope(i) }}{% if i.auto_gate %} · <span class="badge wait">auto gate</span>{% endif %}
+      · added {{ i.added_at.strftime('%m-%d %H:%M') }}{% if i.resume_of %} · resumes run {{ i.resume_of }}{% endif %}
+      {% if i.note %} · note: {{ i.note[:80] }}{% endif %}{% if i.outcome %} · {{ i.outcome }}{% endif %}</div>
+    <div class="buttons small">
+      <button data-act="up" {{ 'disabled' if loop.first }}>↑</button>
+      <button data-act="down" {{ 'disabled' if loop.last }}>↓</button>
+      <button data-act="remove" class="danger">Remove</button>
+    </div>
+  </li>
+  {% endfor %}
+</ol>
+{% else %}
+<p class="muted">Nothing queued.</p>
+{% endif %}
+
+<h2>History</h2>
+{% if s.history %}
+<ul class="list compact">
+  {% for i in s.history %}
+  <li data-id="{{ i.id }}"><span class="pill q-{{ i.state }}">{{ i.state }}</span>
+    <a class="mid" href="/m/{{ i.mkey }}">{{ i.mkey }}</a> {{ scope(i) }}
+    {% if i.run_id %}· <a href="/runs/{{ i.run_id }}">run {{ i.run_id }}</a>{% endif %}
+    {% if i.ended_at %}· {{ i.ended_at.strftime('%m-%d %H:%M') }}{% endif %}
+    <span class="muted">{{ i.outcome or '' }}</span>
+    {% if i.state in ('failed', 'stopped', 'removed') %}<button data-act="requeue">Queue again</button>{% endif %}</li>
+  {% endfor %}
+</ul>
+{% else %}
+<p class="muted">No finished items yet.</p>
+{% endif %}
+<script src="/static/queue.js" defer></script>
+{% endblock %}

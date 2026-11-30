@@ -23,6 +23,7 @@ from ..parser import NOT_CLOSED, STATUSES
 from ..store import Store, StoreError
 from ..sync import Syncer
 from ..executor import ACTIVE_STATES, ALL_STAGES, Executor
+from ..scheduler import Scheduler
 
 HERE = Path(__file__).parent
 COOKIE = "runner_session"
@@ -36,7 +37,7 @@ CLOSED_GROUPS = ("closed", "closed-narrow", "closed-paper", "abandoned")
 
 
 def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start_sync: bool = True,
-               executor: Optional[Executor] = None) -> FastAPI:
+               executor: Optional[Executor] = None, scheduler: Optional[Scheduler] = None) -> FastAPI:
     if cfg.api_key is None and not cfg.web_is_loopback:
         raise RuntimeError("RUNNER_API_KEY is required when the web server binds a non-loopback "
                            "address (N5)")
@@ -175,12 +176,13 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
         for m in ms:
             groups.setdefault(m["eff_status"], []).append(m)
         waiting = sum(1 for m in ms if m["eff_status"] in NOT_CLOSED and m["open_items"])
-        act = executor.active() if executor else None
+        act = executor.active_runs() if executor else []
+        sched = scheduler.status() if scheduler else None
         return page(request, "board.html", {
             "snap": snap, "groups": groups, "closed_groups": CLOSED_GROUPS,
             "total": len(ms), "waiting": waiting,
             "not_closed": sum(1 for m in ms if m["eff_status"] in NOT_CLOSED),
-            "active": act,
+            "active": act, "sched": sched,
         })
 
     # -- W2 milestone ------------------------------------------------------
@@ -196,12 +198,14 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
         issues = store.issues(snap["id"], mkey=key)
         gaps = [i for i in store.issues(snap["id"], "gap") if i["mkey"] == m["mid"]]
         runs = store.runs(mkey=key, limit=20)
-        active = executor.active() if executor else None
+        active = executor.active_for(key) if executor else None
+        queued = [i for i in store.queue_items(("queued", "running")) if i["mkey"] == key] if scheduler else []
         nxt = next((s for s in stages if s["planned"] and not s["landed"]), None)
         return page(request, "milestone.html", {
             "snap": snap, "m": m, "stages": stages, "items": items,
             "problems": [i for i in issues if i["type"] == "parse"], "gaps": gaps,
             "runs": runs, "active": active, "next_stage": nxt, "can_run": executor is not None,
+            "queued": queued, "can_queue": scheduler is not None,
         })
 
     # -- W4 issues ---------------------------------------------------------
@@ -264,6 +268,80 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
         except RuntimeError as e:
             raise HTTPException(409, str(e))
         return RedirectResponse(f"/runs/{run.id}", status_code=303)
+
+    def need_scheduler() -> Scheduler:
+        if scheduler is None:
+            raise HTTPException(409, "this process has no scheduler")
+        return scheduler
+
+    @app.post("/m/{key}/queue")
+    async def into_queue(key: str, sid: str = Form(..., max_length=32), note: str = Form("", max_length=4000),
+                         auto_gate: str = Form("off")):
+        sc = need_scheduler()
+        snap = snapshot()
+        m = await asyncio.to_thread(store.milestone, snap["id"], key)
+        if m is None or not m["order_path"]:
+            raise HTTPException(404, "no milestone with a work order under that key")
+        stages = {s["sid"] for s in await asyncio.to_thread(store.stages, snap["id"], key)}
+        if sid != ALL_STAGES and sid not in stages:
+            raise HTTPException(400, f"{sid} is not a stage of {key}")
+        try:
+            await sc.enqueue(mkey=key, mid=m["mid"], scope=sid, auto_gate=auto_gate == "on", note=note)
+        except ValueError as e:
+            raise HTTPException(409, str(e))
+        return RedirectResponse("/queue", status_code=303)
+
+    @app.get("/queue", response_class=HTMLResponse)
+    def queue_page(request: Request):
+        sc = need_scheduler()
+        try:
+            snap = store.latest()
+        except StoreError:
+            snap = None
+        st = sc.status()
+        titles = {}
+        if snap:
+            titles = {m["key"]: m["title"] for m in store.milestones(snap["id"])}
+        cur_run = executor.runs.get(st["current"]["run_id"]) if st["current"] and executor else None
+        return page(request, "queue.html", {"snap": snap, "s": st, "titles": titles, "cur_run": cur_run})
+
+    @app.get("/api/queue")
+    def api_queue():
+        st = need_scheduler().status()
+        conv = lambda d: d and {k: (v.isoformat() if hasattr(v, "isoformat") else v) for k, v in d.items()}
+        return {**st, "current": conv(st["current"]), "queued": [conv(i) for i in st["queued"]],
+                "history": [conv(i) for i in st["history"]]}
+
+    @app.post("/api/queue/{qid}/move")
+    async def api_queue_move(qid: int, body: dict = Body(...)):
+        try:
+            await need_scheduler().move(qid, -1 if body.get("dir") == "up" else 1)
+        except KeyError as e:
+            raise HTTPException(404, str(e))
+        return {"ok": True}
+
+    @app.post("/api/queue/{qid}/remove")
+    async def api_queue_remove(qid: int):
+        try:
+            await need_scheduler().remove(qid)
+        except KeyError as e:
+            raise HTTPException(404, str(e))
+        except ValueError as e:
+            raise HTTPException(409, str(e))
+        return {"ok": True}
+
+    @app.post("/api/queue/{qid}/requeue")
+    async def api_queue_requeue(qid: int):
+        try:
+            await need_scheduler().requeue(qid)
+        except ValueError as e:
+            raise HTTPException(409, str(e))
+        return {"ok": True}
+
+    @app.post("/api/scheduler")
+    async def api_scheduler(body: dict = Body(...)):
+        await need_scheduler().set_paused(bool(body.get("paused")))
+        return {"ok": True}
 
     @app.get("/runs", response_class=HTMLResponse)
     def runs_page(request: Request, m: Optional[str] = None):
@@ -453,11 +531,13 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
 
     if executor is not None:
         @app.on_event("startup")
-        def _recover_runs():
+        async def _recover_runs():
             try:
-                executor.recover()
+                await asyncio.to_thread(executor.recover)
             except Exception:
                 pass
+            if scheduler is not None and start_sync:
+                scheduler.start()
 
     if syncer is not None and start_sync:
         @app.on_event("startup")
