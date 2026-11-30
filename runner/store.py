@@ -570,6 +570,10 @@ class Store:
         rows = self.query("SELECT paused FROM scheduler WHERE id = 1")
         return bool(rows and rows[0]["paused"])
 
+    def scheduler_row(self) -> Optional[dict]:
+        rows = self.query("SELECT paused, updated_at FROM scheduler WHERE id = 1")
+        return rows[0] if rows else None
+
     def scheduler_set(self, paused: bool, at: datetime) -> None:
         if self.query("SELECT id FROM scheduler WHERE id = 1"):
             self.execute("UPDATE scheduler SET paused = ?, updated_at = ? WHERE id = 1", [p_bool(paused), p_ts(at)])

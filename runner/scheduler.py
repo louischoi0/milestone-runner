@@ -114,6 +114,32 @@ class Scheduler:
         await asyncio.to_thread(self.store.scheduler_set, paused, now())
         self._wake.set()
 
+    def pause_info(self, items: list[dict]) -> Optional[dict]:
+        """When and why the scheduler is paused. A failed or stopped item
+        pauses it in the same step that ends the item, so the item that
+        ended at the pause's own timestamp is its cause (older rows: within
+        a few seconds); with none, the operator paused it."""
+        row = self.store.scheduler_row()
+        if not row or not row["paused"]:
+            return None
+        at = row["updated_at"]
+        cause = None
+        for i in items:
+            if i["state"] in ("failed", "stopped"):
+                end = i.get("ended_at")
+                if end is not None and at is not None and end == at:
+                    cause = i
+        if cause is None and at is not None:
+            # the item may have been queued again since (its ended_at cleared):
+            # fall back to the run it resumes, which ended at the pause
+            for i in items:
+                rid = i.get("resume_of")
+                if rid and i["state"] == "queued":
+                    r = self.store.run(rid)
+                    if r and r.get("ended_at") and abs((at - r["ended_at"]).total_seconds()) <= 10:
+                        cause = {**i, "state": r["state"], "outcome": r.get("outcome"), "requeued": True}
+        return {"at": at, "item": cause, "by": "failure" if cause else "operator"}
+
     def status(self) -> dict:
         paused = self.store.scheduler_paused()
         items = self.store.queue_items()
@@ -123,7 +149,8 @@ class Scheduler:
         online = self.task is not None and not self.task.done()
         return {"state": state, "paused": paused, "online": online, "last_tick": self.last_tick, "current": running, "queued": queued,
                 "history": [i for i in reversed(items) if i["state"] in ("done", "failed", "stopped", "removed")][:50],
-                "waiting_on": self.waiting_on if not running else None, "last_error": self.last_error}
+                "waiting_on": self.waiting_on if not running else None, "last_error": self.last_error,
+                "pause": self.pause_info(items) if paused else None}
 
     # -- the loop ------------------------------------------------------------
 
@@ -159,9 +186,10 @@ class Scheduler:
                 pass
 
     async def _finish(self, item: dict, state: str, outcome: str, pause: bool) -> None:
-        await asyncio.to_thread(self.store.queue_update, item["id"], state=state, ended_at=now(), outcome=outcome)
+        t = now()       # one timestamp: the pause names the item that caused it (pause_info)
+        await asyncio.to_thread(self.store.queue_update, item["id"], state=state, ended_at=t, outcome=outcome)
         if pause:
-            await asyncio.to_thread(self.store.scheduler_set, True, now())
+            await asyncio.to_thread(self.store.scheduler_set, True, t)
         log.info("queue item %s %s: %s", item["id"], state, outcome)
 
     async def tick(self) -> None:

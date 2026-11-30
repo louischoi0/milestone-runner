@@ -41,6 +41,25 @@
     {% if sched.last_tick %}<span class="muted small">checked {{ sched.last_tick.strftime('%H:%M:%S') }} UTC</span>{% endif %}
     <a class="more" href="/queue">Queue page →</a>
   </div>
+  {% if sched.paused %}
+  {% set p = sched.pause %}{% set head = sched.queued[0] if sched.queued else None %}
+  <div class="pause-banner" id="pause-banner" data-queued="{{ sched.queued|length }}"
+       data-next="{{ (head.mkey ~ (' (resumes run ' ~ head.resume_of ~ ')' if head.resume_of else '')) if head else '' }}">
+    <div class="pause-text">
+      <b>Scheduler paused{% if p and p.at %} since {{ p.at.strftime('%m-%d %H:%M') }} UTC{% endif %}</b>
+      {% if p and p.item %}
+        — <a class="mid" href="/m/{{ p.item.mkey }}">{{ p.item.mkey }}</a> {{ p.item.state }}{% if p.item.run_id %}
+        (<a href="/runs/{{ p.item.run_id }}">run {{ p.item.run_id }}</a>){% endif %}{% if p.item.requeued %}, since queued again{% endif %}.
+        <span class="muted">A failed or stopped job pauses the flow so the next one does not start over it.</span>
+      {% else %}
+        — paused by the operator.
+      {% endif %}
+      <div class="muted small">{% if sched.queued %}{{ sched.queued|length }} job{{ 's' if sched.queued|length != 1 }} waiting; next:
+        <b>{{ head.mkey }}</b>{% if head.resume_of %} (resumes run {{ head.resume_of }}){% endif %}.{% else %}Nothing is queued.{% endif %}</div>
+    </div>
+    <button type="button" class="primary" id="sched-resume">Resume scheduler</button>
+  </div>
+  {% endif %}
   {% if sched.last_error %}<p class="banner err">{{ sched.last_error }}</p>{% endif %}
   {% if sched.waiting_on %}<p class="muted">{{ sched.waiting_on }}</p>{% endif %}
   <div class="split">
@@ -100,8 +119,8 @@
     {% endfor %}
   </div>
 </section>
-<script src="/static/board.js" defer></script>
 {% endif %}
+{% if sched %}<script src="/static/board.js" defer></script>{% endif %}
 <section class="summary">
   <div><b>{{ total }}</b><span>milestones</span></div>
   <div><b>{{ not_closed }}</b><span>not closed</span></div>

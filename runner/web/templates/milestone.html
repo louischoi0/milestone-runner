@@ -1,32 +1,54 @@
 {% extends "base.html" %}
 {% block title %}{{ m.key }} · Milestone runner{% endblock %}
 {% set blob = github ~ '/blob/' ~ snap.commit ~ '/' %}
+{% macro ov_block(b) %}
+  {% if b.kind == 'p' %}<p>{% if b.tag %}<span class="badge src">{{ b.tag }}</span> {% endif %}{{ b.html|safe }}</p>
+  {% elif b.kind == 'ul' %}<ul>{% for i in b['items'] %}<li>{{ i|safe }}</li>{% endfor %}</ul>
+  {% else %}<h3>{{ b.html|safe }}</h3>{% endif %}
+{% endmacro %}
 {% block body %}
-<p class="crumb"><a href="/">Board</a> / {{ m.key }}</p>
-<h1><span class="mid">{{ m.key }}</span> {{ m.title }}</h1>
-<div class="badges big">
-  <span class="pill s-{{ m.eff_status }}">{{ m.eff_status }}</span>
-  {% if m.status_conflict %}<span class="badge conflict">register {{ m.status }} · header {{ m.header_status }}</span>{% endif %}
-  {% if m.stages_planned %}<span class="badge">{{ m.stages_landed }} / {{ m.stages_planned }} stages landed</span>{% endif %}
-  {% if m.open_items %}<span class="badge wait">{{ m.open_items }} open item{{ 's' if m.open_items != 1 }}</span>{% endif %}
-</div>
+<header class="page-head">
+  <p class="crumb"><a href="/">Board</a> / {{ m.key }}</p>
+  <h1><span class="mid">{{ m.key }}</span> {{ m.title }}</h1>
+  <div class="badges">
+    <span class="pill s-{{ m.eff_status }}">{{ m.eff_status }}</span>
+    {% if m.status_conflict %}<span class="badge conflict">register {{ m.status }} · header {{ m.header_status }}</span>{% endif %}
+    {% if m.stages_planned %}<span class="badge">{{ m.stages_landed }} / {{ m.stages_planned }} stages landed</span>{% endif %}
+    {% if m.open_items %}<span class="badge wait">{{ m.open_items }} open item{{ 's' if m.open_items != 1 }}</span>{% endif %}
+  </div>
+</header>
 
-<dl class="facts">
-  <div><dt>written</dt><dd>{{ m.written }}</dd></div>
-  <div><dt>opened</dt><dd>{{ m.opened }}</dd></div>
-  <div><dt>closed</dt><dd>{{ m.closed }}</dd></div>
-  <div><dt>landed</dt><dd>{% if m.landed and m.landed not in ('-', 'n/a') %}<a href="{{ github }}/commit/{{ m.landed|replace('`','') }}"><code>{{ m.landed|replace('`','') }}</code></a>{% else %}{{ m.landed }}{% endif %}</dd></div>
-  <div><dt>tag</dt><dd>{{ m.tag }}</dd></div>
-  <div><dt>last</dt><dd>{{ m.last }}</dd></div>
-</dl>
-<p class="links">
-  {% if m.order_path %}<a href="{{ blob }}{{ m.order_path }}">Work order on GitHub</a>{% endif %}
-  <a href="{{ blob }}instructions/milestones.md#L{{ m.reg_line }}">Register row</a>
-  {% if m.header_line %}<a href="{{ blob }}{{ m.order_path }}#L{{ m.header_line }}">Status header</a>{% endif %}
-</p>
+<div class="page-grid">
+<div class="col main-col">
 
-<section class="panel">
-  <h2>Work status <span class="muted small">kept in the runner's store; the md documents hold the content</span></h2>
+{% if overview %}
+<section class="panel overview" id="overview">
+  <div class="section-head">
+    <h2>Overview</h2>
+    <a class="muted small" href="{{ blob }}{{ m.order_path }}#L{{ overview.line }}">from the work order · {{ overview.heading_html|safe }}</a>
+  </div>
+  <div class="prose">
+    {% for b in overview.blocks[:overview.lead] %}{{ ov_block(b) }}{% endfor %}
+  </div>
+  {% if overview.blocks|length > overview.lead %}
+  <details class="more-text">
+    <summary>Read the rest of this section ({{ overview.blocks|length - overview.lead }} more)</summary>
+    <div class="prose">{% for b in overview.blocks[overview.lead:] %}{{ ov_block(b) }}{% endfor %}</div>
+  </details>
+  {% endif %}
+  {% if overview.outline|length > 1 %}
+  <nav class="outline" aria-label="Sections of the work order">
+    {% for o in overview.outline %}<a href="{{ blob }}{{ m.order_path }}#L{{ o.line }}">{{ o.html|safe }}</a>{% endfor %}
+  </nav>
+  {% endif %}
+</section>
+{% endif %}
+
+<section class="panel" id="work-status">
+  <div class="section-head">
+    <h2>Work status</h2>
+    <span class="muted small">kept in the runner's store; the md documents hold the content</span>
+  </div>
   {% if state.status %}
   <p><span class="pill s-{{ state.status }}">{{ state.status }}</span>
     {% if state.stage %} · working on <b>{{ state.stage }}</b>{% endif %}
@@ -39,7 +61,7 @@
     <summary>History ({{ state.history|length }})</summary>
     <ul class="list compact">
       {% for e in state.history %}
-      <li><span class="ts">{{ e.at[:16]|replace('T',' ') }}</span> <b>{{ e.kind }}</b>
+      <li><span class="ts muted small">{{ e.at[:16]|replace('T',' ') }}</span> <b>{{ e.kind }}</b>
         {% if e.stage %}{{ e.stage }}{% endif %}{% if e.status %} → {{ e.status }}{% endif %}
         {% if e.commit %}<a href="{{ github }}/commit/{{ e.commit }}"><code>{{ e.commit[:9] }}</code></a>{% endif %}
         {% if e.ref %}<code>{{ e.ref }}</code>{% endif %}
@@ -52,119 +74,143 @@
   {% endif %}
 </section>
 
+<section class="panel" id="stages">
+  <div class="section-head"><h2>Stages <span class="count">{{ stages|length }}</span></h2></div>
+  {% if stages %}
+  <ol class="timeline">
+    {% for s in stages %}
+    <li class="{{ 'landed' if s.landed else 'planned' }}{{ ' now' if s.now }}">
+      <div class="tl-head">
+        <a href="{{ blob }}{{ m.order_path }}#L{{ s.line }}"><b>{{ s.sid }}</b></a>
+        <span class="pill {{ 'ok' if s.landed else ('run-running' if s.now else '') }}">{{ 'landed' if s.landed else ('in progress' if s.now else 'planned') }}</span>
+        {% if s.md_landed is defined and s.md_landed != s.landed %}<span class="badge conflict">md: {{ 'landed' if s.md_landed else 'not landed' }}</span>{% endif %}
+        {% if not s.planned %}<span class="badge conflict">not in Stages</span>{% endif %}
+        {% if s.landed_commit %}<a href="{{ github }}/commit/{{ s.landed_commit }}"><code>{{ s.landed_commit|short }}</code></a>{% endif %}
+        {% if s.log_line %}<a class="muted small" href="{{ blob }}{{ m.order_path }}#L{{ s.log_line }}">log</a>{% endif %}
+      </div>
+      <div class="tl-title">{{ s.title }}</div>
+    </li>
+    {% endfor %}
+  </ol>
+  {% else %}
+  <p class="muted">No stages parsed.</p>
+  {% endif %}
+</section>
+
+<section id="items">
+  <h2>Operator items <span class="count">{{ items|length }}</span></h2>
+  {% if items %}
+  <div class="table-wrap">
+  <table class="items">
+    <thead><tr><th>item</th><th>state</th><th>question</th><th>mark</th></tr></thead>
+    <tbody>
+    {% for i in items %}
+    <tr>
+      <td><a href="{{ blob }}{{ m.order_path }}#L{{ i.line }}">{{ i.iid }}</a></td>
+      <td><span class="pill st-{{ i.state }}">{{ i.state }}</span></td>
+      <td>{{ i.text }}</td>
+      <td class="muted">{{ i.mark }}</td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+  {% else %}
+  <p class="muted">No operator items parsed.</p>
+  {% endif %}
+</section>
+
+{% if problems %}
+<section>
+  <h2>Parse problems <span class="count">{{ problems|length }}</span></h2>
+  <ul class="list">
+    {% for p in problems %}
+    <li><span class="badge parse">{{ p.section }}</span> <a href="/issues/{{ p.id }}">{{ p.title }}</a>
+      {% if p.line %}<a class="muted" href="{{ blob }}{{ p.path }}#L{{ p.line }}">line {{ p.line }}</a>{% endif %}</li>
+    {% endfor %}
+  </ul>
+</section>
+{% endif %}
+
+{% if gaps %}
+<section>
+  <h2>Known gaps naming {{ m.mid }} <span class="count">{{ gaps|length }}</span></h2>
+  <ul class="list">
+    {% for g in gaps %}
+    <li><a href="{{ blob }}{{ g.path }}#L{{ g.line }}">{{ g.title }}</a> <span class="muted">{{ g.section }}</span></li>
+    {% endfor %}
+  </ul>
+</section>
+{% endif %}
+</div>
+
+<aside class="col side">
 {% if can_run and m.order_path %}
 <section class="panel go">
-  <h2>Run a stage</h2>
+  <h2>Run</h2>
   {% if active %}
     <p class="banner live">Run <a href="/runs/{{ active.id }}">{{ active.id }}</a> on {{ m.key }} is {{ active.state }}.
        This milestone's worktree takes one session at a time.</p>
   {% endif %}
   {% for q in queued %}
-    <p class="muted">In the <a href="/queue">queue</a>: {{ 'whole milestone' if q.scope == 'ALL' else q.scope }} · {{ q.state }}{% if q.auto_gate %} · auto gate{% endif %} · model {{ q.model or 'default' }}</p>
+    <p class="banner muted-banner">In the <a href="/queue">queue</a>: {{ 'whole milestone' if q.scope == 'ALL' else q.scope }} · {{ q.state }}{% if q.auto_gate %} · auto gate{% endif %} · model {{ q.model or 'default' }}</p>
   {% endfor %}
   <form method="post" action="/m/{{ m.key }}/run" class="go-form">
     <label>Scope
       <select name="sid" required>
-        <option value="ALL" selected>Whole milestone — every stage not yet landed ({{ stages|rejectattr('landed')|list|length }} of {{ stages|length }})</option>
+        <option value="ALL" selected>Whole milestone — {{ stages|rejectattr('landed')|list|length }} of {{ stages|length }} stages left</option>
         {% for s in stages %}<option value="{{ s.sid }}">Stage {{ s.sid }}{{ ' (landed)' if s.landed }} — {{ s.title[:60] }}</option>{% endfor %}
       </select>
     </label>
     <label>Model
       <select name="model">
-        <option value="">Default — {{ default_model }} (~/.claude/settings.json)</option>
+        <option value="">Default — {{ default_model }}</option>
         {% for alias, label in model_aliases.items() %}<option value="{{ alias }}">{{ label }} — {{ alias }}</option>{% endfor %}
       </select>
     </label>
-    <label>Note to the session (optional)
+    <label>Note to the session <span class="muted">(optional)</span>
       <textarea name="note" rows="3" maxlength="4000" placeholder="Anything to add to the fixed prompt"></textarea>
     </label>
-    <label class="switch"><input type="checkbox" name="auto_gate" value="on">
-      <span><b>Auto gate</b> — on: where the order or the rules need the operator's decision (an unmarked item, a rule change),
-      the session adopts CLA's proposal, records it as adopted under auto gate, and runs to the end, including the merge into
-      dev and the push of dev at the close. Off: it stops and waits for you. Either way: no push to main, no force push,
-      failed gates are fixed rather than passed, and host-level commands still wait for you.</span></label>
-    <p class="muted">The session works in <code>~/workspaces/ckdbs/.claude/worktrees/wf-{{ m.mid|lower }}</code> on branch
-      <code>wf-{{ m.mid|lower }}</code> (cut from origin/dev), in workflow mode on this order.
-      <b>Go ahead</b> opens it now, whatever the queue is doing. <b>Into queue</b> adds it to the work queue; the scheduler
-      runs queued milestones one at a time, in order.</p>
+    <label class="check" title="On: at an operator decision the session adopts CLA's proposal, records it, and runs to the end, including the merge into dev and the push of dev. Off: it stops and waits for you. Either way: no push to main, no force push, failed gates are fixed, host-level commands wait for you.">
+      <input type="checkbox" name="auto_gate" value="on"> Auto gate <span class="muted small">— adopt CLA's proposals, run to the end</span></label>
     <div class="buttons">
       <button type="submit" class="primary" {{ 'disabled' if active }}>Go ahead</button>
       {% if can_queue %}<button type="submit" formaction="/m/{{ m.key }}/queue">Into queue</button>{% endif %}
     </div>
+    <p class="hint">Works in <code>worktrees/wf-{{ m.mid|lower }}</code> on <code>wf-{{ m.mid|lower }}</code>, cut from origin/dev.
+      <b>Go ahead</b> starts now; <b>Into queue</b> waits its turn in the scheduler.</p>
   </form>
   {% if runs %}
-  <h3>Runs</h3>
-  <ul class="list">
+  <h3>Runs <span class="count">{{ runs|length }}</span></h3>
+  <ul class="list compact">
     {% for r in runs %}
-    <li><a href="/runs/{{ r.id }}">{{ r.started_at.strftime('%Y-%m-%d %H:%M') }}</a>
+    <li><a href="/runs/{{ r.id }}">{{ r.started_at.strftime('%m-%d %H:%M') }}</a>
       <span class="pill run-{{ r.state }}">{{ r.state }}</span>{% if r.auto_gate %} <span class="badge wait">auto gate</span>{% endif %}
-      <span class="badge model">{{ r.model_used or r.model or 'default' }}</span> {{ 'whole milestone' if r.sid == 'ALL' else r.sid }}
-      {% if r.cost is not none %}<span class="muted">${{ r.cost }}</span>{% endif %}
-      {% if r.outcome %}<span class="muted">· {{ r.outcome }}</span>{% endif %}</li>
+      <span class="badge model">{{ r.model_used or r.model or 'default' }}</span>
+      <span class="muted small">{{ 'whole' if r.sid == 'ALL' else r.sid }}{% if r.cost is not none %} · ${{ r.cost }}{% endif %}</span>
+      {% if r.outcome %}<div class="muted small">{{ r.outcome[:120] }}</div>{% endif %}</li>
     {% endfor %}
   </ul>
   {% endif %}
 </section>
 {% endif %}
 
-<h2>Stages</h2>
-{% if stages %}
-<ol class="timeline">
-  {% for s in stages %}
-  <li class="{{ 'landed' if s.landed else 'planned' }}{{ ' now' if s.now }}">
-    <div class="tl-head">
-      <a href="{{ blob }}{{ m.order_path }}#L{{ s.line }}"><b>{{ s.sid }}</b></a>
-      <span class="pill {{ 'ok' if s.landed else ('run-running' if s.now else '') }}">{{ 'landed' if s.landed else ('in progress' if s.now else 'planned') }}</span>
-      {% if s.md_landed is defined and s.md_landed != s.landed %}<span class="badge conflict">md: {{ 'landed' if s.md_landed else 'not landed' }}</span>{% endif %}
-      {% if not s.planned %}<span class="badge conflict">not in Stages</span>{% endif %}
-      {% if s.landed_commit %}<a href="{{ github }}/commit/{{ s.landed_commit }}"><code>{{ s.landed_commit|short }}</code></a>{% endif %}
-      {% if s.log_line %}<a class="muted" href="{{ blob }}{{ m.order_path }}#L{{ s.log_line }}">log</a>{% endif %}
-    </div>
-    <div class="tl-title">{{ s.title }}</div>
-  </li>
-  {% endfor %}
-</ol>
-{% else %}
-<p class="muted">No stages parsed.</p>
-{% endif %}
-
-<h2>Operator items</h2>
-{% if items %}
-<div class="table-wrap">
-<table class="items">
-  <thead><tr><th>item</th><th>state</th><th>question</th><th>mark</th></tr></thead>
-  <tbody>
-  {% for i in items %}
-  <tr>
-    <td><a href="{{ blob }}{{ m.order_path }}#L{{ i.line }}">{{ i.iid }}</a></td>
-    <td><span class="pill st-{{ i.state }}">{{ i.state }}</span></td>
-    <td>{{ i.text }}</td>
-    <td class="muted">{{ i.mark }}</td>
-  </tr>
-  {% endfor %}
-  </tbody>
-</table>
+<section class="panel">
+  <h2>Facts</h2>
+  <dl class="facts">
+    <div><dt>written</dt><dd>{{ m.written or '—' }}</dd></div>
+    <div><dt>opened</dt><dd>{{ m.opened or '—' }}</dd></div>
+    <div><dt>closed</dt><dd>{{ m.closed or '—' }}</dd></div>
+    <div><dt>landed</dt><dd>{% if m.landed and m.landed not in ('-', 'n/a') %}<a href="{{ github }}/commit/{{ m.landed|replace('`','') }}"><code>{{ m.landed|replace('`','') }}</code></a>{% else %}{{ m.landed or '—' }}{% endif %}</dd></div>
+    <div><dt>tag</dt><dd>{{ m.tag or '—' }}</dd></div>
+    <div><dt>last</dt><dd>{{ m.last or '—' }}</dd></div>
+  </dl>
+  <p class="links">
+    {% if m.order_path %}<a href="{{ blob }}{{ m.order_path }}">Work order</a>{% endif %}
+    <a href="{{ blob }}instructions/milestones.md#L{{ m.reg_line }}">Register row</a>
+    {% if m.header_line %}<a href="{{ blob }}{{ m.order_path }}#L{{ m.header_line }}">Status header</a>{% endif %}
+  </p>
+</section>
+</aside>
 </div>
-{% else %}
-<p class="muted">No operator items parsed.</p>
-{% endif %}
-
-{% if problems %}
-<h2>Parse problems</h2>
-<ul class="list">
-  {% for p in problems %}
-  <li><span class="badge parse">{{ p.section }}</span> <a href="/issues/{{ p.id }}">{{ p.title }}</a>
-    {% if p.line %}<a class="muted" href="{{ blob }}{{ p.path }}#L{{ p.line }}">line {{ p.line }}</a>{% endif %}</li>
-  {% endfor %}
-</ul>
-{% endif %}
-
-{% if gaps %}
-<h2>Known gaps naming {{ m.mid }}</h2>
-<ul class="list">
-  {% for g in gaps %}
-  <li><a href="{{ blob }}{{ g.path }}#L{{ g.line }}">{{ g.title }}</a> <span class="muted">{{ g.section }}</span></li>
-  {% endfor %}
-</ul>
-{% endif %}
 {% endblock %}

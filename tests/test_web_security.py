@@ -256,3 +256,69 @@ def test_resume_panel_offers_presets_model_and_auto_gate():
     assert "checked" in ag and 'type="radio"' not in sec                                    # the run's auto gate is the default
     assert "claude --resume c2c18f1c-ece6" in sec
     assert "style=" not in sec and "<script" not in sec        # CSP: no inline style or script
+
+
+def test_board_shows_why_the_scheduler_is_paused_and_a_resume_button():
+    import dataclasses
+    from datetime import datetime, timezone
+    from runner import config as config_mod
+    from runner.web.app import create_app
+
+    at = datetime(2026, 11, 30, 2, 41, 59, tzinfo=timezone.utc)
+    q = [{"id": 1, "mkey": "EK", "scope": "ALL", "auto_gate": True, "resume_of": 77},
+         {"id": 2, "mkey": "EC", "scope": "ALL", "auto_gate": False, "resume_of": None}]
+
+    def sched(pause):
+        class S:
+            def status(self):
+                return {"state": "paused", "paused": True, "online": True, "last_tick": None, "current": None,
+                        "history": [], "queued": q, "waiting_on": None, "last_error": None, "pause": pause}
+        return S()
+
+    cfg = dataclasses.replace(config_mod.load(), api_key=None, web_host="127.0.0.1")
+    get = lambda p: TestClient(create_app(cfg, FakeStore(), None, start_sync=False, scheduler=sched(p))).get("/").text
+    html = get({"at": at, "by": "failure", "item": {"mkey": "EK", "state": "failed", "run_id": 77, "requeued": True}})
+    ban = html.split('id="pause-banner"')[1].split('id="sched-resume"')[0]
+    assert "paused since 11-30 02:41 UTC" in ban and "EK" in ban and "run 77" in ban and "queued again" in ban
+    assert "2 jobs waiting" in ban and "resumes run 77" in ban
+    assert 'data-next="EK (resumes run 77)"' in html and "/static/board.js" in html
+    html = get({"at": at, "by": "operator", "item": None})
+    assert "paused by the operator" in html
+
+
+def test_milestone_page_shows_the_overview_above_work_status():
+    from types import SimpleNamespace
+    from tests.test_overview import ORDER
+
+    class Store2(FakeStore):
+        def milestone(self, snap, key):
+            return dict(FakeStore().milestones(snap)[0], order_path="v/workorder-zz.md", reg_line=3, header_line=3,
+                        written="", opened="", closed="", landed="", tag="")
+
+        def stages(self, snap, key):
+            return []
+
+        def items(self, snap, key):
+            return []
+
+        def runs(self, mkey=None, limit=20):
+            return []
+
+        def ms_state(self, key):
+            return None
+
+        def ms_events(self, key, limit=50):
+            return []
+
+    shown = []
+    mirror = SimpleNamespace(show=lambda sha, path: shown.append((sha, path)) or ORDER)
+    cfg = dataclasses.replace(config_mod.load(), api_key=None, web_host="127.0.0.1")
+    c = TestClient(create_app(cfg, Store2(), SimpleNamespace(mirror=mirror, state=None), start_sync=False))
+    html = c.get("/m/ZZ").text
+    assert html.index('id="overview"') < html.index('id="work-status"')
+    ov = html.split('id="overview"')[1].split("</section>")[0]
+    assert "What ZZ is" in ov and "<b>no <code>SERIALIZABLE</code>; still</b>" in ov
+    assert "Read the rest of this section (2 more)" in ov and "<script>x" not in ov
+    assert "workorder-zz.md#L7" in ov and ov.count('class="outline"') == 1
+    c.get("/m/ZZ")
+    assert shown == [("a" * 40, "v/workorder-zz.md")]          # cached per commit and path

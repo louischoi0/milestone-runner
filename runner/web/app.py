@@ -26,6 +26,7 @@ from ..store import Store, StoreError
 from ..sync import Syncer
 from ..executor import ACTIVE_STATES, ALL_STAGES, MODEL_ALIASES, Executor, check_model
 from ..scheduler import Scheduler
+from ..overview import overview as overview_of
 from ..msstate import EventError, MsState
 
 HERE = Path(__file__).parent
@@ -287,6 +288,25 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
 
     # -- W2 milestone ------------------------------------------------------
 
+    _ov_cache: dict[tuple[str, str], Optional[dict]] = {}
+
+    def order_overview(commit: str, path: Optional[str]) -> Optional[dict]:
+        """The order's own account of the milestone, read from the mirror at
+        the snapshot's commit (cached per commit and path)."""
+        mirror = getattr(syncer, "mirror", None)
+        if not path or mirror is None:
+            return None
+        k = (commit, path)
+        if k not in _ov_cache:
+            if len(_ov_cache) > 256:
+                _ov_cache.clear()
+            try:
+                _ov_cache[k] = overview_of(mirror.show(commit, path))
+            except Exception:
+                log.exception("overview of %s failed", path)
+                _ov_cache[k] = None
+        return _ov_cache[k]
+
     @app.get("/m/{key}", response_class=HTMLResponse)
     def milestone(request: Request, key: str):
         snap = snapshot()
@@ -314,7 +334,7 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
             "snap": snap, "m": m, "stages": stages, "items": items,
             "problems": [i for i in issues if i["type"] == "parse"], "gaps": gaps,
             "runs": runs, "active": active, "next_stage": nxt, "can_run": executor is not None,
-            "state": state,
+            "state": state, "overview": order_overview(snap["commit"], m["order_path"]),
             "queued": queued, "can_queue": scheduler is not None,
         })
 

@@ -141,3 +141,30 @@ def test_a_run_lost_to_a_restart_is_resumed_not_failed():
         assert it["state"] == "queued" and it["resume_of"] == r.id and not st.scheduler_paused()
 
     asyncio.run(flow())
+
+
+def test_pause_info_names_the_job_that_paused_it():
+    st = Store("127.0.0.1", int(PORT))
+    st.ensure_schema()
+    for i in st.queue_items(("queued", "running")):
+        st.queue_update(i["id"], state="removed")
+    st.scheduler_set(False, __import__("datetime").datetime.now(__import__("datetime").timezone.utc))
+    st.write_snapshot(Snapshot("e" * 40, [ms("QE")], [], []))
+    ex = FakeExecutor()
+    sc = Scheduler(st, ex)
+
+    async def flow():
+        a = await sc.enqueue(mkey="QE", mid="QE", scope="ALL", auto_gate=False, note="")
+        await sc.tick()
+        r = ex.runs[max(ex.runs)]
+        r.state, r.outcome = "failed", "boom"
+        await sc.tick()
+        p = sc.status()["pause"]
+        assert p["by"] == "failure" and p["item"]["id"] == a["id"] and p["item"]["state"] == "failed"
+        await sc.set_paused(False)
+        assert sc.status()["pause"] is None
+        await sc.set_paused(True)
+        assert sc.status()["pause"]["by"] == "operator"
+        await sc.set_paused(False)
+
+    asyncio.run(flow())
