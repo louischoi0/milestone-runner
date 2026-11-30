@@ -25,6 +25,42 @@
   {% if m.header_line %}<a href="{{ blob }}{{ m.order_path }}#L{{ m.header_line }}">Status header</a>{% endif %}
 </p>
 
+{% if can_run and m.order_path %}
+<section class="panel go">
+  <h2>Run a stage</h2>
+  {% if active %}
+    <p>Run <a href="/runs/{{ active.id }}">{{ active.id }}</a> ({{ active.mkey }} {{ active.sid }}) is {{ active.state }}.
+       One run at a time on this host.</p>
+  {% else %}
+  <form method="post" action="/m/{{ m.key }}/run" class="go-form">
+    <label>Stage
+      <select name="sid" required>
+        {% for s in stages %}<option value="{{ s.sid }}" {{ 'selected' if next_stage and s.sid == next_stage.sid }}>{{ s.sid }}{{ ' (landed)' if s.landed }} — {{ s.title[:60] }}</option>{% endfor %}
+      </select>
+    </label>
+    <label>Note to the session (optional)
+      <textarea name="note" rows="3" maxlength="4000" placeholder="Anything to add to the fixed stage prompt"></textarea>
+    </label>
+    <p class="muted">Starts Claude Code in <code>~/workspaces/ckdbs/.claude/worktrees/wf-{{ m.mid|lower }}</code> on branch
+      <code>wf-{{ m.mid|lower }}</code> (cut from origin/dev), in workflow mode on this order. It stops at the land step.
+      Pushes to main and force pushes are refused; a push other than to <code>wf-{{ m.mid|lower }}</code> waits for your approval.</p>
+    <button type="submit" class="primary">Go ahead</button>
+  </form>
+  {% endif %}
+  {% if runs %}
+  <h3>Runs</h3>
+  <ul class="list">
+    {% for r in runs %}
+    <li><a href="/runs/{{ r.id }}">{{ r.started_at.strftime('%Y-%m-%d %H:%M') }}</a>
+      <span class="pill run-{{ r.state }}">{{ r.state }}</span> {{ r.sid }}
+      {% if r.cost is not none %}<span class="muted">${{ r.cost }}</span>{% endif %}
+      {% if r.outcome %}<span class="muted">· {{ r.outcome }}</span>{% endif %}</li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+</section>
+{% endif %}
+
 <h2>Stages</h2>
 {% if stages %}
 <ol class="timeline">

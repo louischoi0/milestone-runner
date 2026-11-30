@@ -1,0 +1,64 @@
+{% extends "base.html" %}
+{% block title %}Run {{ r.mkey }} {{ r.sid }} · Milestone runner{% endblock %}
+{% block body %}
+<p class="crumb"><a href="/runs">Runs</a> / <a href="/m/{{ r.mkey }}">{{ r.mkey }}</a> / {{ r.sid }}</p>
+<div id="run" data-run="{{ r.id }}" data-live="{{ 'yes' if live else 'no' }}">
+<h1><span class="mid">{{ r.mkey }}</span> {{ r.sid }} <span id="state" class="pill run-{{ r.state }}">{{ r.state }}</span></h1>
+
+<dl class="facts">
+  <div><dt>started</dt><dd>{{ r.started_at.strftime('%Y-%m-%d %H:%M:%S') }} UTC</dd></div>
+  <div><dt>cost</dt><dd id="cost">{% if r.cost is not none %}${{ r.cost }}{% else %}—{% endif %}</dd></div>
+  <div><dt>turns</dt><dd id="turns">{{ r.turns if r.turns is not none else '—' }}</dd></div>
+  <div><dt>errors</dt><dd id="errors">{{ r.errors }}</dd></div>
+  <div><dt>branch</dt><dd><code>{{ r.branch }}</code></dd></div>
+  <div><dt>session</dt><dd><code id="session">{{ r.session_id or '—' }}</code></dd></div>
+</dl>
+<p class="muted">Worktree <code>{{ r.worktree }}</code>. Attach a terminal after the run ends:
+  <code id="attach">cd {{ r.worktree }} && claude --resume {{ r.session_id or '&lt;session&gt;' }}</code></p>
+<p id="outcome" class="outcome">{{ r.outcome or '' }}</p>
+
+<div id="lasterror" class="banner err" hidden></div>
+
+<section id="approvals" class="panel" hidden>
+  <h2>Waiting for you</h2>
+  <ul id="approval-list" class="list"></ul>
+</section>
+
+<section class="panel controls" id="controls" {{ '' if live else 'hidden' }}>
+  <form id="prompt-form">
+    <label for="prompt">Prompt to the session</label>
+    <textarea id="prompt" rows="3" maxlength="20000" placeholder="Type a message; Ctrl+Enter sends"></textarea>
+    <div class="buttons">
+      <button type="submit" class="primary">Send</button>
+      <button type="button" id="interrupt">Interrupt</button>
+      <button type="button" id="stop" class="danger">Stop run</button>
+    </div>
+  </form>
+</section>
+<section class="panel" id="resume-panel" {{ 'hidden' if live or not r.session_id else '' }}>
+  <form id="resume-form">
+    <label for="resume-text">Resume this session (starts a new run on the same session)</label>
+    <textarea id="resume-text" rows="2" placeholder="Optional first prompt"></textarea>
+    <div class="buttons"><button type="submit" class="primary">Resume</button></div>
+  </form>
+</section>
+
+<div class="split">
+  <section class="panel">
+    <h2>Issues <span id="issue-count" class="count">0</span></h2>
+    <ul id="issues" class="list compact"></ul>
+  </section>
+  <section class="panel">
+    <h2>Approvals</h2>
+    <ul class="list compact" id="approval-history">
+      {% for a in approvals %}<li><span class="pill {{ 'ok' if a.answer == 'allow' else 'st-open' }}">{{ a.answer or 'pending' }}</span> <code>{{ a.ask }}</code> <span class="muted">{{ a.reason }}</span></li>{% endfor %}
+    </ul>
+  </section>
+</div>
+
+<h2>Session <label class="muted toggle"><input type="checkbox" id="follow" checked> follow</label>
+  <label class="muted toggle"><input type="checkbox" id="show-thinking"> thinking</label></h2>
+<ol id="log" class="log"></ol>
+</div>
+<script src="/static/run.js" defer></script>
+{% endblock %}

@@ -12,6 +12,7 @@
   <nav>
     <a href="/" class="{{ 'on' if request.url.path == '/' }}">Board</a>
     <a href="/issues" class="{{ 'on' if request.url.path.startswith('/issues') }}">Issues</a>
+    <a href="/runs" class="{{ 'on' if request.url.path.startswith('/runs') }}">Runs</a>
     <form method="post" action="/logout" class="logout"><button type="submit">Sign out</button></form>
   </nav>
 </header>

@@ -1,0 +1,174 @@
+// Live view of one run (W3): the session's messages as they arrive, tool
+// calls folded with their results, the last error on top, approvals and
+// controls. Talks to /runs/<id>/stream (SSE) and /api/runs/<id>/*.
+(function () {
+  var root = document.getElementById('run');
+  if (!root) return;
+  var id = root.dataset.run;
+  var log = document.getElementById('log');
+  var follow = document.getElementById('follow');
+  var showThinking = document.getElementById('show-thinking');
+  var tools = {};
+  var lastSeq = -1;
+  var issues = 0;
+
+  function el(tag, cls, text) {
+    var e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text !== undefined && text !== null) e.textContent = text;
+    return e;
+  }
+  function scroll() { if (follow.checked) window.scrollTo(0, document.body.scrollHeight); }
+  function time(ev) { return el('span', 'ts', (ev.ts || '').slice(11, 19)); }
+
+  function issue(kind, text) {
+    issues += 1;
+    document.getElementById('issue-count').textContent = issues;
+    var li = el('li');
+    li.appendChild(el('span', 'badge t-' + kind, kind));
+    li.appendChild(document.createTextNode(' ' + String(text).slice(0, 400)));
+    document.getElementById('issues').prepend(li);
+  }
+  function lastError(text) {
+    var b = document.getElementById('lasterror');
+    b.hidden = false;
+    b.textContent = 'Last error: ' + String(text).slice(0, 600);
+  }
+  function setState(ev) {
+    var s = document.getElementById('state');
+    s.textContent = ev.state;
+    s.className = 'pill run-' + ev.state;
+    if (ev.cost !== null && ev.cost !== undefined) document.getElementById('cost').textContent = '$' + Number(ev.cost).toFixed(4);
+    if (ev.turns !== null && ev.turns !== undefined) document.getElementById('turns').textContent = ev.turns;
+    document.getElementById('outcome').textContent = ev.outcome || '';
+    var ended = ['stopped', 'failed', 'lost'].indexOf(ev.state) >= 0;
+    document.getElementById('controls').hidden = ended;
+    if (ended) document.getElementById('resume-panel').hidden = false;
+  }
+
+  function approval(ev) {
+    var sec = document.getElementById('approvals');
+    var list = document.getElementById('approval-list');
+    sec.hidden = false;
+    var li = el('li', 'approval');
+    li.id = 'approval-' + ev.id;
+    li.appendChild(el('div', 'muted', ev.tool + ' · ' + ev.reason));
+    li.appendChild(el('pre', 'cmd', ev.ask));
+    var note = el('input');
+    note.placeholder = 'Note (optional, sent to the session)';
+    li.appendChild(note);
+    var yes = el('button', 'primary', 'Allow');
+    var no = el('button', 'danger', 'Deny');
+    function answer(allow) {
+      post('/api/runs/' + id + '/approvals/' + ev.id, {allow: allow, note: note.value}).then(function () { li.remove(); if (!list.children.length) sec.hidden = true; });
+    }
+    yes.onclick = function () { answer(true); };
+    no.onclick = function () { answer(false); };
+    var row = el('div', 'buttons'); row.appendChild(yes); row.appendChild(no); li.appendChild(row);
+    list.appendChild(li);
+  }
+
+  function render(ev) {
+    if (ev.seq <= lastSeq) return;
+    lastSeq = ev.seq;
+    var li;
+    switch (ev.kind) {
+      case 'operator':
+        li = el('li', 'ev operator'); li.appendChild(time(ev));
+        li.appendChild(el('div', 'who', ev.first ? 'stage prompt' : 'operator'));
+        li.appendChild(el('pre', 'body', ev.text)); break;
+      case 'text':
+        li = el('li', 'ev text' + (ev.sub ? ' sub' : '')); li.appendChild(time(ev));
+        li.appendChild(el('pre', 'body', ev.text)); break;
+      case 'thinking':
+        li = el('li', 'ev thinking'); li.hidden = !showThinking.checked; li.appendChild(time(ev));
+        li.appendChild(el('pre', 'body', ev.text)); break;
+      case 'tool':
+        li = el('li', 'ev tool' + (ev.sub ? ' sub' : ''));
+        var d = el('details');
+        var sm = el('summary'); sm.appendChild(time(ev));
+        sm.appendChild(el('b', 'tname', ev.name)); sm.appendChild(el('code', 'what', ' ' + (ev.what || '').slice(0, 200)));
+        var st = el('span', 'pill tstate', 'running'); sm.appendChild(st);
+        d.appendChild(sm);
+        d.appendChild(el('pre', 'body input', JSON.stringify(ev.input, null, 2)));
+        li.appendChild(d); tools[ev.id] = {details: d, state: st}; break;
+      case 'result':
+        var t = tools[ev.id];
+        if (t) {
+          t.state.textContent = ev.error ? 'error' : 'done';
+          t.state.className = 'pill tstate ' + (ev.error ? 'st-open' : 'ok');
+          t.details.appendChild(el('pre', 'body out' + (ev.error ? ' err' : ''), ev.text + (ev.truncated ? '\n… (truncated)' : '')));
+          if (ev.error) { t.details.open = true; issue('tool', ev.text); lastError(ev.text); }
+          return;
+        }
+        li = el('li', 'ev result'); li.appendChild(el('pre', 'body', ev.text)); break;
+      case 'denied':
+        issue('denied', ev.ask + ' — ' + ev.reason);
+        li = el('li', 'ev denied'); li.appendChild(time(ev));
+        li.appendChild(el('div', 'who', 'refused by policy')); li.appendChild(el('pre', 'body', ev.ask + '\n' + ev.reason)); break;
+      case 'approval':
+        approval(ev);
+        li = el('li', 'ev approval'); li.appendChild(time(ev));
+        li.appendChild(el('div', 'who', 'waiting for approval')); li.appendChild(el('pre', 'body', ev.ask)); break;
+      case 'approval-answer':
+        var a = document.getElementById('approval-' + ev.id); if (a) a.remove();
+        if (!ev.allow) issue('denied', 'operator denied approval ' + ev.id + (ev.note ? ': ' + ev.note : ''));
+        li = el('li', 'ev meta', (ev.allow ? 'allowed' : 'denied') + (ev.note ? ' — ' + ev.note : '')); break;
+      case 'turn-end':
+        li = el('li', 'ev turn'); li.appendChild(time(ev));
+        li.appendChild(el('div', 'who', 'turn ended · ' + (ev.reason || ev.subtype) + ' · ' + ev.turns + ' turns · $' + (ev.cost || 0).toFixed(4)));
+        if (ev.is_error) { issue('turn', ev.subtype); lastError(ev.subtype); }
+        if (ev.denials) issue('denied', ev.denials + ' tool call(s) denied this turn');
+        break;
+      case 'error':
+        issue('error', ev.text); lastError(ev.text);
+        li = el('li', 'ev error'); li.appendChild(time(ev)); li.appendChild(el('pre', 'body', ev.text)); break;
+      case 'state':
+        setState(ev); return;
+      case 'system':
+        if (ev.subtype === 'init') {
+          li = el('li', 'ev meta', 'session started · ' + (ev.model || '') + ' · ' + (ev.cwd || ''));
+        } else { return; }
+        break;
+      default: return;
+    }
+    log.appendChild(li);
+    scroll();
+  }
+
+  function post(url, body) {
+    return fetch(url, {method: 'POST', credentials: 'same-origin',
+      headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body || {})})
+      .then(function (r) { return r.json().then(function (j) { if (!r.ok) { alert(j.error || r.status); throw j; } return j; }); });
+  }
+
+  var es;
+  function connect() {
+    es = new EventSource('/runs/' + id + '/stream?after=' + lastSeq);
+    es.onmessage = function (m) { try { render(JSON.parse(m.data)); } catch (e) { console.error(e); } };
+    es.addEventListener('end', function () { es.close(); });
+  }
+  connect();
+
+  showThinking.onchange = function () {
+    log.querySelectorAll('.thinking').forEach(function (x) { x.hidden = !showThinking.checked; });
+  };
+  var form = document.getElementById('prompt-form');
+  var box = document.getElementById('prompt');
+  form.onsubmit = function (e) {
+    e.preventDefault();
+    var text = box.value.trim(); if (!text) return;
+    post('/api/runs/' + id + '/prompt', {text: text}).then(function () { box.value = ''; });
+  };
+  box.onkeydown = function (e) { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) form.requestSubmit(); };
+  document.getElementById('interrupt').onclick = function () { post('/api/runs/' + id + '/interrupt'); };
+  document.getElementById('stop').onclick = function () {
+    if (confirm('Stop this run? The session can be resumed later.')) post('/api/runs/' + id + '/stop');
+  };
+  var rf = document.getElementById('resume-form');
+  if (rf) rf.onsubmit = function (e) {
+    e.preventDefault();
+    post('/api/runs/' + id + '/resume', {text: document.getElementById('resume-text').value})
+      .then(function (j) { location.href = '/runs/' + j.run; });
+  };
+})();

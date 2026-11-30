@@ -6,6 +6,11 @@ After=milestone-runner-store.service network-online.target
 [Service]
 WorkingDirectory=/home/ukjin/workspaces/orchestration
 Environment=RUNNER_STORE_PORT=15440 RUNNER_WEB_HOST=127.0.0.1 RUNNER_WEB_PORT=8740
+Environment=RUNNER_CKDBS_DIR=%h/workspaces/ckdbs
+# Run limits per session (N3); proposals until R1 measures a real stage (Q7).
+Environment=RUNNER_MAX_TURNS=300 RUNNER_MAX_BUDGET_USD=25 RUNNER_MAX_WALL_S=14400
+# Claude Code sessions build and test ckdbs: they need its toolchain on PATH.
+Environment=PATH=%h/.local/bin:%h/.cargo/bin:/usr/local/bin:/usr/bin:/bin
 # RUNNER_API_KEY=... (mode 0600). Required: the tunnel publishes this port
 # as workflow.kdbs.dev, so a missing file fails the unit instead of serving
 # without a key.
@@ -13,11 +18,12 @@ EnvironmentFile=%h/.config/milestone-runner/web.env
 ExecStart=/home/ukjin/workspaces/orchestration/.venv/bin/python -m runner serve
 Restart=always
 RestartSec=5
+# A run's Claude Code session writes the ckdbs worktrees, ~/.claude and build
+# trees under ~/bench-runs, so the home directory is not read-only here.
+# Stopping or restarting this unit ends the active session (resumable).
 NoNewPrivileges=yes
-PrivateTmp=yes
-ProtectSystem=strict
-ProtectHome=read-only
-ReadWritePaths=/home/ukjin/bench-runs/orchestration/runtime
+KillMode=control-group
+TimeoutStopSec=20
 
 [Install]
 WantedBy=default.target

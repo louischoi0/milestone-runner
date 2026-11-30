@@ -53,3 +53,27 @@ def test_snapshot_roundtrip_and_prune():
     st.prune(keep=1)
     assert st.milestones(ids[0]) == []
     assert len(st.milestones(ids[-1])) == 1
+
+
+@pytest.mark.skipif(not PORT, reason="set RUNNER_TEST_STORE_PORT to a throwaway kdbs server")
+def test_run_log_roundtrip():
+    from datetime import datetime, timezone
+    st = Store("127.0.0.1", int(PORT))
+    st.ensure_schema()
+    now = datetime.now(timezone.utc)
+    rid = int(now.timestamp() * 1000)
+    st.run_insert({"id": rid, "mkey": "ZZ", "sid": "ZZ-S0", "branch": "wf-zz", "worktree": "/w",
+                   "prompt": "it's a prompt", "started_at": now, "state": "starting"})
+    st.run_update(rid, state="idle", cost=0.123456, turns=3, session_id="abc", outcome="it's done")
+    r = st.run(rid)
+    assert (r["state"], r["turns"], r["session_id"], r["outcome"]) == ("idle", 3, "abc", "it's done")
+    assert r["cost"] == "0.123456"
+    base = st.max_id("event") + 1
+    used = st.event_insert(base, rid, 0, '{"text": "' + "'" * 6000 + '"}')
+    assert used >= 2
+    assert st.events(rid) == ['{"text": "' + "'" * 6000 + '"}']
+    aid = st.max_id("approval") + 1
+    st.approval_insert({"id": aid, "run": rid, "tool": "Bash", "ask": "git push origin dev", "reason": "r",
+                        "asked_at": now})
+    st.approval_answer(aid, "allow", "ok", now)
+    assert st.approvals(rid)[0]["answer"] == "allow"

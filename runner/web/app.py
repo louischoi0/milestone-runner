@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import hmac
 import threading
 import time
@@ -12,7 +13,7 @@ from collections import defaultdict, deque
 from pathlib import Path
 from typing import Optional
 
-from fastapi import FastAPI, Form, HTTPException, Request
+from fastapi import Body, FastAPI, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
@@ -21,6 +22,7 @@ from ..config import Config
 from ..parser import NOT_CLOSED, STATUSES
 from ..store import Store, StoreError
 from ..sync import Syncer
+from ..executor import ACTIVE_STATES, Executor
 
 HERE = Path(__file__).parent
 COOKIE = "runner_session"
@@ -33,7 +35,8 @@ ISSUE_TYPES = ("gap", "item", "parse", "store", "review", "gate")
 CLOSED_GROUPS = ("closed", "closed-narrow", "closed-paper", "abandoned")
 
 
-def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start_sync: bool = True) -> FastAPI:
+def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start_sync: bool = True,
+               executor: Optional[Executor] = None) -> FastAPI:
     if cfg.api_key is None and not cfg.web_is_loopback:
         raise RuntimeError("RUNNER_API_KEY is required when the web server binds a non-loopback "
                            "address (N5)")
@@ -82,6 +85,10 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
                                     + (f"?{request.url.query}" if request.url.query else ""),
                                     status_code=308)
         public = path == "/login" or path.startswith("/static/")
+        if request.method not in ("GET", "HEAD", "OPTIONS"):
+            origin = request.headers.get("origin")
+            if origin and origin.split("://", 1)[-1] != request.headers.get("host", ""):
+                return JSONResponse({"error": "cross-origin request refused"}, status_code=403)
         if not public and not authorised(request):
             if path.startswith("/api/") or path == "/events" or \
                     request.headers.get("accept", "").startswith("application/json"):
@@ -168,10 +175,12 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
         for m in ms:
             groups.setdefault(m["eff_status"], []).append(m)
         waiting = sum(1 for m in ms if m["eff_status"] in NOT_CLOSED and m["open_items"])
+        act = executor.active() if executor else None
         return page(request, "board.html", {
             "snap": snap, "groups": groups, "closed_groups": CLOSED_GROUPS,
             "total": len(ms), "waiting": waiting,
             "not_closed": sum(1 for m in ms if m["eff_status"] in NOT_CLOSED),
+            "active": act,
         })
 
     # -- W2 milestone ------------------------------------------------------
@@ -186,9 +195,13 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
         items = store.items(snap["id"], key)
         issues = store.issues(snap["id"], mkey=key)
         gaps = [i for i in store.issues(snap["id"], "gap") if i["mkey"] == m["mid"]]
+        runs = store.runs(mkey=key, limit=20)
+        active = executor.active() if executor else None
+        nxt = next((s for s in stages if s["planned"] and not s["landed"]), None)
         return page(request, "milestone.html", {
             "snap": snap, "m": m, "stages": stages, "items": items,
             "problems": [i for i in issues if i["type"] == "parse"], "gaps": gaps,
+            "runs": runs, "active": active, "next_stage": nxt, "can_run": executor is not None,
         })
 
     # -- W4 issues ---------------------------------------------------------
@@ -217,6 +230,151 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
             raise HTTPException(404, "no such issue in the current snapshot")
         return page(request, "issue.html", {"snap": snap, "r": rows[0],
                                             "raw": store.text(snap["id"], f"issue:{iid}")})
+
+    # -- R1: runs (Go ahead, live view W3, history W6) ----------------------
+
+    def need_executor() -> Executor:
+        if executor is None:
+            raise HTTPException(409, "this process has no executor")
+        return executor
+
+    def run_row(run_id: int) -> dict:
+        r = store.run(run_id)
+        if r is None:
+            raise HTTPException(404, "no such run")
+        return r
+
+    def live(run_id: int):
+        return executor.runs.get(run_id) if executor else None
+
+    @app.post("/m/{key}/run")
+    async def go_ahead(request: Request, key: str, sid: str = Form(..., max_length=32),
+                       note: str = Form("", max_length=4000)):
+        ex = need_executor()
+        snap = snapshot()
+        m = await asyncio.to_thread(store.milestone, snap["id"], key)
+        if m is None or not m["order_path"]:
+            raise HTTPException(404, "no milestone with a work order under that key")
+        stages = {s["sid"] for s in await asyncio.to_thread(store.stages, snap["id"], key)}
+        if sid not in stages:
+            raise HTTPException(400, f"{sid} is not a stage of {key}")
+        try:
+            run = await ex.start(mkey=key, mid=m["mid"], sid=sid, order_path=m["order_path"], note=note)
+        except RuntimeError as e:
+            raise HTTPException(409, str(e))
+        return RedirectResponse(f"/runs/{run.id}", status_code=303)
+
+    @app.get("/runs", response_class=HTMLResponse)
+    def runs_page(request: Request, m: Optional[str] = None):
+        rows = store.runs(mkey=m)
+        try:
+            snap = store.latest()
+        except StoreError:
+            snap = None
+        return page(request, "runs.html", {"snap": snap, "rows": rows, "mfilter": m})
+
+    @app.get("/runs/{run_id}", response_class=HTMLResponse)
+    def run_page(request: Request, run_id: int):
+        r = run_row(run_id)
+        lv = live(run_id)
+        try:
+            snap = store.latest()
+        except StoreError:
+            snap = None
+        return page(request, "run.html", {"snap": snap, "r": r, "live": lv is not None and lv.state in ACTIVE_STATES,
+                                          "approvals": store.approvals(run_id)})
+
+    @app.get("/runs/{run_id}/stream")
+    async def run_stream(request: Request, run_id: int, after: int = -1):
+        r = await asyncio.to_thread(run_row, run_id)
+        lv = live(run_id)
+
+        async def gen():
+            yield ": open\n\n"
+            if lv is None:
+                for body in await asyncio.to_thread(store.events, run_id, after):
+                    yield f"data: {body}\n\n"
+                yield "event: end\ndata: {}\n\n"
+                return
+            q: asyncio.Queue = asyncio.Queue()
+            lv.subscribers.add(q)
+            try:
+                for ev in list(lv.events):
+                    if ev["seq"] > after:
+                        yield "data: " + json.dumps(ev, ensure_ascii=False) + "\n\n"
+                while not await request.is_disconnected():
+                    try:
+                        ev = await asyncio.wait_for(q.get(), timeout=15)
+                    except asyncio.TimeoutError:
+                        yield ": keepalive\n\n"
+                        continue
+                    if ev is None:
+                        yield "event: end\ndata: {}\n\n"
+                        return
+                    yield "data: " + json.dumps(ev, ensure_ascii=False) + "\n\n"
+            finally:
+                lv.subscribers.discard(q)
+        del r
+        return StreamingResponse(gen(), media_type="text/event-stream", headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/runs/{run_id}")
+    def api_run(run_id: int):
+        lv = live(run_id)
+        if lv is not None:
+            return lv.summary()
+        r = run_row(run_id)
+        return {k: (v.isoformat() if hasattr(v, "isoformat") else v) for k, v in r.items()}
+
+    def live_or_409(run_id: int):
+        lv = live(run_id)
+        if lv is None or lv.state not in ACTIVE_STATES:
+            raise HTTPException(409, "the run is not active")
+        return lv
+
+    @app.post("/api/runs/{run_id}/prompt")
+    async def api_prompt(run_id: int, body: dict = Body(...)):
+        text = str(body.get("text", "")).strip()
+        if not text or len(text) > 20000:
+            raise HTTPException(400, "text is required (at most 20000 characters)")
+        await need_executor().send(live_or_409(run_id), text)
+        return {"ok": True}
+
+    @app.post("/api/runs/{run_id}/interrupt")
+    async def api_interrupt(run_id: int):
+        await need_executor().interrupt(live_or_409(run_id))
+        return {"ok": True}
+
+    @app.post("/api/runs/{run_id}/stop")
+    async def api_stop(run_id: int):
+        await need_executor().stop(live_or_409(run_id))
+        return {"ok": True}
+
+    @app.post("/api/runs/{run_id}/approvals/{aid}")
+    async def api_approval(run_id: int, aid: int, body: dict = Body(...)):
+        try:
+            need_executor().answer(live_or_409(run_id), aid, bool(body.get("allow")),
+                                   str(body.get("note", ""))[:1000])
+        except KeyError as e:
+            raise HTTPException(404, str(e))
+        return {"ok": True}
+
+    @app.post("/api/runs/{run_id}/resume")
+    async def api_resume(run_id: int, body: dict = Body(default={})):
+        ex = need_executor()
+        r = await asyncio.to_thread(run_row, run_id)
+        if r["state"] in ACTIVE_STATES and live(run_id):
+            raise HTTPException(409, "the run is still active")
+        if not r["session_id"]:
+            raise HTTPException(409, "the run never got a session id; start a new run instead")
+        snap = snapshot()
+        m = await asyncio.to_thread(store.milestone, snap["id"], r["mkey"])
+        try:
+            run = await ex.start(mkey=r["mkey"], mid=(m or {}).get("mid", r["mkey"].split(".")[0]), sid=r["sid"],
+                                 order_path=(m or {}).get("order_path") or "", note=str(body.get("text", "")),
+                                 resume_of=r)
+        except RuntimeError as e:
+            raise HTTPException(409, str(e))
+        return {"ok": True, "run": run.id}
 
     # -- JSON API ----------------------------------------------------------
 
@@ -286,6 +444,14 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
                 await asyncio.sleep(5)
         return StreamingResponse(gen(), media_type="text/event-stream",
                                  headers={"Cache-Control": "no-store"})
+
+    if executor is not None:
+        @app.on_event("startup")
+        def _recover_runs():
+            try:
+                executor.recover()
+            except Exception:
+                pass
 
     if syncer is not None and start_sync:
         @app.on_event("startup")

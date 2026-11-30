@@ -51,13 +51,15 @@ SCHEMA: dict[str, str] = {
     "issue": "id int64, type varchar(16), title varchar(256), path varchar(128), line int32, "
              "mkey varchar(16) NULL, section varchar(128), detail varchar(64)",
     "text_chunk": "id int64, owner varchar(64), part int32, body varchar(4096)",
-    # R1+ tables (§3.3), created now so later steps add no DDL to a live store.
-    "run": "id int64, mkey varchar(16), sid varchar(32), session_id varchar(64), "
-           "worktree varchar(128), started_at timestamp, ended_at timestamp NULL, "
-           "outcome varchar(32), cost decimal(12,6), turns int32",
+    # R1 run log (§3.3, F9). Keys: run = epoch ms at start; event and
+    # approval = a counter the runner issues (max(id) + 1 at start-up).
+    "run": "id int64, mkey varchar(16), sid varchar(32), branch varchar(64), worktree varchar(256), "
+           "prompt varchar(1024), session_id varchar(64) NULL, resumed_from int64 NULL, "
+           "started_at timestamp, ended_at timestamp NULL, state varchar(24), outcome varchar(256) NULL, "
+           "cost decimal(12,6) NULL, turns int32 NULL, events int64, errors int32",
     "event": "id int64, run int64, seq int64, part int32, body varchar(4096)",
-    "approval": "id int64, run int64 NULL, ask varchar(512), answer varchar(256) NULL, "
-                "who varchar(64) NULL, asked_at timestamp, answered_at timestamp NULL",
+    "approval": "id int64, run int64, tool varchar(64), ask varchar(1024), reason varchar(256), "
+                "answer varchar(16) NULL, note varchar(512) NULL, asked_at timestamp, answered_at timestamp NULL",
 }
 SNAPSHOT_TABLES = ("milestone", "stage", "item", "issue", "text_chunk")
 
@@ -136,6 +138,12 @@ def p_text(v: Optional[str]):
 
 def p_bool(v: bool):
     return (kwp.T_BOOL, 0, struct.pack("<B", 1 if v else 0))
+
+
+def p_dec(v: Optional[float], scale: int = 6):
+    if v is None:
+        return (kwp.T_DECIMAL, scale, None)
+    return (kwp.T_DECIMAL, scale, struct.pack("<q", int(round(v * 10 ** scale))))
 
 
 def p_ts(dt: Optional[datetime]):
@@ -229,9 +237,22 @@ class Store:
     def tables(self) -> set[str]:
         return {r["name"] for r in self.query("SELECT name FROM sys.tables")}
 
+    RUN_TABLES = ("run", "event", "approval")
+
     def ensure_schema(self) -> list[str]:
         have = self.tables()
         made = []
+        # The R0 placeholders of the run tables never held a row; replace them
+        # with the R1 shape once (a column added later would need SPARE slots).
+        if "run" in have:
+            try:
+                self.query("SELECT state, errors FROM run LIMIT 1")
+            except StoreError:
+                if not self.query("SELECT id FROM run LIMIT 1"):
+                    for t in self.RUN_TABLES:
+                        if t in have:
+                            self.execute(f"DROP TABLE {t}")
+                            have.discard(t)
         for name, cols in SCHEMA.items():
             if name not in have:
                 self.execute(f"CREATE TABLE {name} ({cols}) BTREE")
@@ -398,6 +419,72 @@ class Store:
             where.append("mkey = ?")
             params.append(p_text(mkey))
         return self._in_snap("issue", snap, "*", " AND ".join(where), params)
+
+    # -- runs (F9) ----------------------------------------------------------
+
+    def run_insert(self, r: dict) -> None:
+        self.execute(
+            "INSERT INTO run (id, mkey, sid, branch, worktree, prompt, session_id, resumed_from, started_at, "
+            "ended_at, state, outcome, cost, turns, events, errors) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [p_int(r["id"]), p_text(r["mkey"]), p_text(r["sid"]), p_text(r["branch"]), p_text(r["worktree"]),
+             p_text(fit(r["prompt"])), p_text(r.get("session_id")),
+             (kwp.T_INT64, 0, None) if r.get("resumed_from") is None else p_int(r["resumed_from"]),
+             p_ts(r["started_at"]), p_ts(None), p_text(r["state"]), p_text(None),
+             p_dec(None), (kwp.T_INT32, 0, None), p_int(0), p_int(0, kwp.T_INT32)])
+
+    def run_update(self, run_id: int, **f) -> None:
+        enc = {"session_id": p_text, "state": p_text, "outcome": lambda v: p_text(None if v is None else fit(v, 700)),
+               "ended_at": p_ts, "cost": p_dec, "turns": lambda v: p_int(v, kwp.T_INT32),
+               "events": p_int, "errors": lambda v: p_int(v, kwp.T_INT32)}
+        cols = [k for k in f if k in enc]
+        if not cols:
+            return
+        sql = "UPDATE run SET " + ", ".join(f"{c} = ?" for c in cols) + " WHERE id = ?"
+        self.execute(sql, [enc[c](f[c]) for c in cols] + [p_int(run_id)])
+
+    def runs(self, mkey: Optional[str] = None, limit: int = 200) -> list[dict]:
+        if mkey:
+            return self.query(f"SELECT * FROM run WHERE mkey = ? ORDER BY id DESC LIMIT {int(limit)}",
+                              [p_text(mkey)])
+        return self.query(f"SELECT * FROM run ORDER BY id DESC LIMIT {int(limit)}")
+
+    def run(self, run_id: int) -> Optional[dict]:
+        rows = self.query("SELECT * FROM run WHERE id = ?", [p_int(run_id)])
+        return rows[0] if rows else None
+
+    def event_insert(self, eid_start: int, run_id: int, seq: int, body: str) -> int:
+        """Writes one event as chunks; returns how many ids it used."""
+        parts = chunks(body)
+        rows = []
+        for k, part in enumerate(parts):
+            rows.append([p_int(eid_start + k), p_int(run_id), p_int(seq), p_int(k, kwp.T_INT32), p_text(part)])
+        self._insert_batch("event", "id, run, seq, part, body", "(?, ?, ?, ?, ?)", rows)
+        return len(parts)
+
+    def events(self, run_id: int, after_seq: int = -1) -> list[str]:
+        rows = self.query("SELECT seq, part, body FROM event WHERE run = ? AND seq > ? ORDER BY id",
+                          [p_int(run_id), p_int(after_seq)])
+        out: dict[int, list[str]] = {}
+        for r in rows:
+            out.setdefault(r["seq"], []).append(r["body"])
+        return ["".join(v) for _, v in sorted(out.items())]
+
+    def max_id(self, table: str) -> int:
+        return self._max_id(table)
+
+    def approval_insert(self, a: dict) -> None:
+        self.execute("INSERT INTO approval (id, run, tool, ask, reason, answer, note, asked_at, answered_at) "
+                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                     [p_int(a["id"]), p_int(a["run"]), p_text(a["tool"]), p_text(fit(a["ask"], 3000)),
+                      p_text(fit(a["reason"], 700)), p_text(None), p_text(None), p_ts(a["asked_at"]), p_ts(None)])
+
+    def approval_answer(self, aid: int, answer: str, note: str, at: datetime) -> None:
+        self.execute("UPDATE approval SET answer = ?, note = ?, answered_at = ? WHERE id = ?",
+                     [p_text(answer), p_text(fit(note, 1500)), p_ts(at), p_int(aid)])
+
+    def approvals(self, run_id: int) -> list[dict]:
+        return self.query("SELECT * FROM approval WHERE run = ? ORDER BY id", [p_int(run_id)])
 
     def text(self, snap: int, owner: str) -> str:
         rows = self._in_snap("text_chunk", snap, "part, body", "owner = ?", [p_text(owner)], order="part")
