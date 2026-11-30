@@ -152,9 +152,38 @@
     <p class="banner live">Run <a href="/runs/{{ active.id }}">{{ active.id }}</a> on {{ m.key }} is {{ active.state }}.
        This milestone's worktree takes one session at a time.</p>
   {% endif %}
-  {% for q in queued %}
-    <p class="banner muted-banner">In the <a href="/queue">queue</a>: {{ 'whole milestone' if q.scope == 'ALL' else q.scope }} · {{ q.state }}{% if q.auto_gate %} · auto gate{% endif %} · model {{ q.model or 'default' }}</p>
+  {% set qd = queued|selectattr('state', 'equalto', 'queued')|first %}
+  {% for q in queued if q.state != 'queued' %}
+    <p class="banner muted-banner">From the <a href="/queue">queue</a>: {{ 'whole milestone' if q.scope == 'ALL' else q.scope }} · {{ q.state }}{% if q.auto_gate %} · auto gate{% endif %} · model {{ q.model or 'default' }}</p>
   {% endfor %}
+  {% if qd %}
+  <p class="banner muted-banner">In the <a href="/queue">queue</a>, waiting its turn: {{ 'whole milestone' if qd.scope == 'ALL' else qd.scope }}{% if qd.auto_gate %} · auto gate{% endif %} · model {{ qd.model or 'default' }}.
+     Change its settings or take it out of the queue below.</p>
+  <form class="edit-form go-form" data-id="{{ qd.id }}">
+    <label>Model
+      <select name="model">
+        <option value="" {{ 'selected' if not qd.model }}>Claude Opus 5.5 (fallback)</option>
+        {% for alias, label in model_aliases.items() %}<option value="{{ alias }}" {{ 'selected' if qd.model == alias }}>{{ label }} — {{ alias }}</option>{% endfor %}
+      </select>
+    </label>
+    <label>Billing
+      <select name="billing">
+        <option value="subscription" {{ 'selected' if qd.billing != 'api' }}>Subscription usage (plan limit)</option>
+        <option value="api" {{ 'selected' if qd.billing == 'api' }} {{ '' if api_billing or qd.billing == 'api' else 'disabled' }}>API key (per-token credits){{ '' if api_billing else ' — no server key' }}</option>
+      </select>
+    </label>
+    <label>Note to the session <span class="muted">(optional)</span>
+      <textarea name="note" rows="3" maxlength="4000">{{ qd.note or '' }}</textarea>
+    </label>
+    <label class="check"><input type="checkbox" name="auto_gate" {{ 'checked' if qd.auto_gate }}> Auto gate</label>
+    <div class="buttons">
+      <button type="submit" class="primary">Save changes</button>
+      <button type="button" data-act="remove" class="danger">Dequeue</button>
+    </div>
+    <p class="hint">Takes effect when the item starts. Scope is fixed: dequeue it and queue it again to change it. After a dequeue, <b>Go ahead</b> and <b>Into queue</b> are available again.</p>
+  </form>
+  <script src="/static/mqueue.js" defer></script>
+  {% else %}
   <form method="post" action="/m/{{ m.key }}/run" class="go-form">
     <label>Scope
       <select name="sid" required>
@@ -186,6 +215,7 @@
     <p class="hint">Works in <code>worktrees/wf-{{ m.mid|lower }}</code> on <code>wf-{{ m.mid|lower }}</code>, cut from origin/dev.
       <b>Go ahead</b> starts now; <b>Into queue</b> waits its turn in the scheduler.</p>
   </form>
+  {% endif %}
   {% if runs %}
   <h3>Runs <span class="count">{{ runs|length }}</span></h3>
   <ul class="list compact">

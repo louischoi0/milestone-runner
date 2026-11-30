@@ -415,6 +415,11 @@ class Executor:
             if d.action == "ask" and run.auto_gate and auto_gate_allows(tool, inp):
                 await self._emit(run, "auto-approved", tool=tool, ask=what, reason=d.reason)
                 return PermissionResultAllow()
+            if d.action == "ask" and run.auto_gate:
+                # Auto gate means the operator is not answering: never park the run on an approval.
+                d = Decision("deny", f"{d.reason}: held under auto gate, so it is refused instead of waiting for "
+                                     "the operator. Do it another way, or leave it out, record that with msync, "
+                                     "and continue.")
             if d.action == "deny":
                 run.errors += 1
                 await self._emit(run, "denied", tool=tool, ask=what, reason=d.reason)

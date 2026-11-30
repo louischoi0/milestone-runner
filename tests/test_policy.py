@@ -125,3 +125,19 @@ def test_file_tools_cannot_reach_the_credentials(tool, inp):
 @pytest.mark.parametrize("cmd", ["git environment", "cmake -DENV=1 .", "ls environ_test", "git set-url x"])
 def test_ordinary_commands_with_env_like_words_are_still_allowed(cmd):
     assert bash_decision(cmd).action == "allow"
+
+
+def test_heredoc_body_is_data_not_a_command():
+    body = "cat > a.hpp <<'EOF'\n// a crash is not a shutdown; reboot, mkfs, sudo, dd if=x\nEOF"
+    assert bash_decision(body).action == "allow"
+    assert bash_decision("cd w; " + body + "\ngit status").action == "allow"
+
+
+def test_heredoc_into_a_shell_or_interpreter_is_still_checked():
+    assert bash_decision("bash <<'EOF'\nsudo reboot\nEOF").action == "ask"
+    assert bash_decision("python3 - <<EOF\nimport os; os.system('shutdown now')\nEOF").action == "ask"
+
+
+def test_command_after_a_heredoc_is_still_checked():
+    assert bash_decision("cat > a <<'EOF'\nx\nEOF\nsudo reboot").action == "ask"
+    assert bash_decision("cat > a <<'EOF'\nx").action == "allow"      # unterminated: body still data

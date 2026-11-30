@@ -330,3 +330,52 @@ def test_milestone_page_shows_the_overview_above_work_status():
     assert "workorder-zz.md#L7" in ov and ov.count('class="outline"') == 1
     c.get("/m/ZZ")
     assert shown == [("a" * 40, "v/workorder-zz.md")]          # cached per commit and path
+
+
+def test_milestone_page_offers_edit_and_dequeue_for_a_queued_item_not_go_ahead():
+    from types import SimpleNamespace
+
+    qitem = {"id": 5, "mkey": "ZZ", "mid": "ZZ", "scope": "ALL", "auto_gate": True, "model": "", "billing": "subscription",
+             "note": "keep <b>this</b>", "state": "queued"}
+    items = []
+
+    class Store2(FakeStore):
+        def milestone(self, snap, key):
+            return dict(FakeStore().milestones(snap)[0], order_path="v/workorder-zz.md", reg_line=3, header_line=3,
+                        written="", opened="", closed="", landed="", tag="")
+
+        def stages(self, snap, key):
+            return []
+
+        def items(self, snap, key):
+            return []
+
+        def runs(self, mkey=None, limit=20):
+            return []
+
+        def ms_state(self, key):
+            return None
+
+        def ms_events(self, key, limit=50):
+            return []
+
+        def queue_items(self, states=None):
+            return [i for i in items if states is None or i["state"] in states]
+
+    ex = SimpleNamespace(active_for=lambda k: None, apikey=None, active_runs=lambda: [])
+    sc = SimpleNamespace(status=lambda: {"state": "running", "queued": [], "current": None, "history": [],
+                                         "last_tick": None, "waiting_on": None, "last_error": None, "pause": None})
+    cfg = dataclasses.replace(config_mod.load(), api_key=None, web_host="127.0.0.1")
+    c = TestClient(create_app(cfg, Store2(), SimpleNamespace(mirror=SimpleNamespace(show=lambda s, p: ""), state=None),
+                              start_sync=False, executor=ex, scheduler=sc))
+    items.append(qitem)
+    html = c.get("/m/ZZ").text
+    assert 'data-act="remove"' in html and "Save changes" in html and "/static/mqueue.js" in html
+    assert "Go ahead</button>" not in html and "Into queue</button>" not in html
+    assert "keep &lt;b&gt;this&lt;/b&gt;" in html
+    items[0] = dict(qitem, state="running")                    # a running item is not editable here
+    html = c.get("/m/ZZ").text
+    assert 'data-act="remove"' not in html and "Go ahead</button>" in html
+    items.clear()
+    assert "Go ahead</button>" in c.get("/m/ZZ").text
+    assert "Dequeue" in c.get("/static/mqueue.js").text and "/api/queue/" in c.get("/static/mqueue.js").text

@@ -55,10 +55,27 @@ _SECRET_WHY = ("the runner's credentials and environment are not available to a 
                "work with what the order needs")
 
 
+# A heredoc body is data written to a file or fed to a program, not a command:
+# source text such as "a crash is not a shutdown" must not trip the _ASK words.
+# A body fed to a shell or an interpreter is code and stays in the check.
+_HEREDOC = re.compile(r"<<-?[ \t]*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1[^\n]*\n.*?(?:\n[ \t]*\2[ \t]*(?=\n|$)|\Z)",
+                      re.S)
+_RUNS_BODY = re.compile(r"\b(?:ba|z|da|k|c)?sh\b|\bsudo\b|\beval\b|\bxargs\b|\bsource\b|"
+                        r"\b(?:python[0-9.]*|perl|ruby|node|php|lua|awk|sqlite3|psql|sqlplus)\b")
+
+
+def strip_heredoc_bodies(command: str) -> str:
+    def cut(m: re.Match) -> str:
+        head = command[:m.start()].rsplit("\n", 1)[-1] + command[m.start():m.start() + 40].split("\n", 1)[0]
+        return m.group(0) if _RUNS_BODY.search(head) else "<<" + m.group(2) + " (body omitted)\n"
+    return _HEREDOC.sub(cut, command)
+
+
 def bash_decision(command: str) -> Decision:
     cmd = " ".join(command.split())
     if _SECRET_READ.search(cmd):
         return Decision("deny", _SECRET_WHY)
+    cmd = " ".join(strip_heredoc_bodies(command).split())
     for part in re.split(r"\s*(?:&&|\|\||;|\n)\s*", cmd):
         if not _PUSH.search(part):
             continue
