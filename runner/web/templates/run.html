@@ -55,7 +55,7 @@
 <section class="panel controls" id="controls" {{ '' if live else 'hidden' }}>
   <form id="prompt-form">
     <label for="prompt">Prompt to the session</label>
-    <textarea id="prompt" rows="3" maxlength="20000" placeholder="Type a message; Ctrl+Enter sends"></textarea>
+    <textarea id="prompt" rows="5" maxlength="20000" placeholder="Type a message; Ctrl+Enter sends"></textarea>
     <div class="buttons">
       <button type="submit" class="primary">Send</button>
       <button type="button" id="interrupt">Interrupt</button>
@@ -64,17 +64,53 @@
     </div>
   </form>
 </section>
-<section class="panel" id="resume-panel" {{ 'hidden' if live or not r.session_id else '' }}>
+<section class="panel resume" id="resume-panel" {{ 'hidden' if live or not r.session_id else '' }}
+         data-session="{{ r.session_id or '' }}">
+  <div class="resume-head">
+    <h2>Resume</h2>
+    <span class="muted">continues session <code>{{ (r.session_id or '')[:8] }}…</code> in a new run — the session keeps everything it has done and read</span>
+  </div>
+  <p class="resume-from">This run ended <span class="pill run-{{ r.state }}">{{ r.state }}</span>
+    {% if r.ended_at %}at {{ r.ended_at.strftime('%m-%d %H:%M') }} UTC{% endif %}
+    {% if failure %}— {{ failure.cause }}{% elif r.outcome %}— {{ r.outcome[:140] }}{% endif %}</p>
+
   <form id="resume-form">
-    <label for="resume-text">Resume this session (starts a new run on the same session)</label>
-    <textarea id="resume-text" rows="2" placeholder="Optional first prompt"></textarea>
-    <label>Model <select id="resume-model">
-      <option value="{{ r.model or '' }}" selected>as before — {{ r.model or 'default' }}</option>
-      <option value="">Default — {{ default_model }}</option>
-      {% for alias, label in model_aliases.items() %}<option value="{{ alias }}">{{ label }} — {{ alias }}</option>{% endfor %}
-    </select></label>
-    <label class="switch inline"><input type="checkbox" id="resume-autogate" {{ 'checked' if r.auto_gate }}> <b>Auto gate</b></label>
-    <div class="buttons"><button type="submit" class="primary">Resume</button></div>
+    <div class="prompt-field">
+      <label for="resume-text" class="prompt-label">Message to the session <span class="muted">(optional)</span></label>
+      <textarea id="resume-text" rows="7" maxlength="20000"
+        placeholder="Empty: “Continue where you stopped: say where you are, then go on.”"></textarea>
+      <div class="prompt-aids">
+        <div class="chips" role="group" aria-label="Message presets">
+          <span class="hint">Presets</span>
+          <button type="button" class="chip" data-preset="continue">Continue</button>
+          <button type="button" class="chip" data-preset="status">Report status only</button>
+          <button type="button" class="chip" data-preset="gate">Re-run the failed gate</button>
+          <button type="button" class="chip" data-preset="answer">Answer a question</button>
+        </div>
+        <span class="hint">Ctrl+Enter resumes</span>
+      </div>
+    </div>
+
+    <div class="resume-go">
+      <label class="inline-field" for="resume-model">Model
+        <select id="resume-model">
+          <option value="{{ r.model or '' }}" selected>Same as before — {{ r.model_used or r.model or ('default (' ~ default_model ~ ')') }}</option>
+          <option value="">Default — {{ default_model }}</option>
+          {% for alias, label in model_aliases.items() %}<option value="{{ alias }}">{{ label }} — {{ alias }}</option>{% endfor %}
+        </select>
+      </label>
+      <label class="check"><input type="checkbox" id="resume-autogate" {{ 'checked' if r.auto_gate }}> Auto gate</label>
+      <span class="spacer"></span>
+      <span class="hint" id="resume-summary"></span>
+      <button type="submit" class="primary" id="resume-btn">Resume run</button>
+    </div>
+
+    <details class="resume-term">
+      <summary>Resume in a terminal instead</summary>
+      <div class="copyline"><code id="resume-cmd">cd {{ r.worktree }} && claude --resume {{ r.session_id or '' }}</code>
+        <button type="button" class="chip" id="resume-copy">Copy</button></div>
+      <p class="hint">A terminal session is outside the runner: its steps reach the board only through <code>msync</code>.</p>
+    </details>
   </form>
 </section>
 

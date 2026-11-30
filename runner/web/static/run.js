@@ -208,11 +208,46 @@
     post('/api/runs/' + id + '/auto-gate', {on: ag.checked}).catch(function () { ag.checked = !ag.checked; });
   };
   var rf = document.getElementById('resume-form');
-  if (rf) rf.onsubmit = function (e) {
-    e.preventDefault();
-    post('/api/runs/' + id + '/resume', {text: document.getElementById('resume-text').value,
-      auto_gate: document.getElementById('resume-autogate').checked,
-      model: document.getElementById('resume-model').value})
-      .then(function (j) { location.href = '/runs/' + j.run; });
-  };
+  if (rf) {
+    var rt = document.getElementById('resume-text'), rm = document.getElementById('resume-model');
+    var rsum = document.getElementById('resume-summary');
+    var PRESETS = {
+      'continue': 'Continue where you stopped: say in one line where you are (the stage, the last step done, what is left), then go on.',
+      'status': 'Do not change anything yet. Report where you are: the stage, the last step done, what is left, and any question for the operator. Then end the turn.',
+      'gate': 'Re-run the gate that failed or did not run (the review or the full suite), fix what it finds, and continue.',
+      'answer': "Operator's answer: "
+    };
+    var agBox = document.getElementById('resume-autogate');
+    function ag() { return agBox.checked; }
+    function summary() {
+      var opt = rm.options[rm.selectedIndex];
+      var model = opt ? opt.textContent.split(' — ').pop() : 'default';
+      rsum.textContent = 'Starts a new run · model ' + model + ' · auto gate ' + (ag() ? 'on' : 'off');
+    }
+    rf.querySelectorAll('[data-preset]').forEach(function (b) {
+      b.onclick = function () {
+        rt.value = PRESETS[b.dataset.preset];
+        rt.focus(); rt.setSelectionRange(rt.value.length, rt.value.length);
+      };
+    });
+    rm.onchange = summary;
+    agBox.onchange = summary;
+    summary();
+    rt.onkeydown = function (e) { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) rf.requestSubmit(); };
+    rf.onsubmit = function (e) {
+      e.preventDefault();
+      var btn = document.getElementById('resume-btn');
+      btn.disabled = true; btn.textContent = 'Starting…';
+      post('/api/runs/' + id + '/resume', {text: rt.value, auto_gate: ag(), model: rm.value})
+        .then(function (j) { location.href = '/runs/' + j.run; })
+        .catch(function () { btn.disabled = false; btn.textContent = 'Resume run'; });
+    };
+    var cp = document.getElementById('resume-copy');
+    if (cp) cp.onclick = function () {
+      var t = document.getElementById('resume-cmd').textContent;
+      (navigator.clipboard ? navigator.clipboard.writeText(t) : Promise.reject()).then(function () {
+        cp.textContent = 'Copied'; setTimeout(function () { cp.textContent = 'Copy'; }, 1500);
+      }, function () { window.prompt('Copy the command:', t); });
+    };
+  }
 })();

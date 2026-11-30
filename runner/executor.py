@@ -33,6 +33,8 @@ from .store import Store, mask_secrets
 log = logging.getLogger("runner.executor")
 
 STDERR_KEEP = 60
+RESUME_DEFAULT = ("Continue where you stopped: say in one line where you are (the stage, the last step done, "
+                  "what is left), then go on.")
 ACTIVE_STATES = ("starting", "running", "waiting", "interrupted", "idle")
 
 # Model per run: an alias the CLI resolves to the newest of that family, or a
@@ -292,7 +294,7 @@ class Executor:
         run_id = max(int(time.time() * 1000), await asyncio.to_thread(self.store.max_id, "run") + 1,
                      max(self.runs, default=0) + 1)
         if resume_of:
-            prompt = note.strip() or "The runner restarted. Report where you are, then continue."
+            prompt = note.strip() or RESUME_DEFAULT
             prompt += "\n" + (AUTO_GATE_ON.format(run=run_id) if auto_gate else AUTO_GATE_OFF)
         else:
             prompt = build_prompt(mid, sid, order_path, str(wt), branch, note, auto_gate, run_id)

@@ -222,3 +222,37 @@ def test_run_page_says_why_a_run_failed():
     sec = html.split('id="failure"')[1].split("</section>")[0]
     assert "hidden" not in sec.split(">")[0]
     assert "SIGTERM" in sec and "143" in sec and "Bash" in sec and "Resume" in sec
+
+
+def test_resume_panel_offers_presets_model_and_auto_gate():
+    import dataclasses
+    from datetime import datetime, timezone
+    from runner import config as config_mod
+    from runner.web.app import create_app
+
+    t = datetime(2026, 11, 30, 2, 41, tzinfo=timezone.utc)
+    row = {"id": 8, "mkey": "EK", "sid": "ALL", "branch": "wf-ek", "worktree": "/w", "prompt": "p",
+           "session_id": "c2c18f1c-ece6", "resumed_from": None, "started_at": t, "ended_at": t, "state": "stopped",
+           "outcome": "stopped by the operator", "cost": 0.4, "turns": 3, "errors": 0, "auto_gate": True,
+           "model": "opus", "model_used": "claude-opus-5-5"}
+
+    class Store2(FakeStore):
+        def run(self, rid):
+            return dict(row)
+
+        def events(self, rid, after=-1):
+            return []
+
+        def approvals(self, rid):
+            return []
+
+    cfg = dataclasses.replace(config_mod.load(), api_key=None, web_host="127.0.0.1")
+    html = TestClient(create_app(cfg, Store2(), None, start_sync=False)).get("/runs/8").text
+    sec = html.split('id="resume-panel"')[1].split("</section>")[0]
+    assert "c2c18f1c" in sec and "stopped by the operator" in sec
+    assert sec.count('data-preset="') == 4
+    assert "Same as before — claude-opus-5-5" in sec
+    ag = sec.split('id="resume-autogate"')[1].split(">")[0]
+    assert "checked" in ag and 'type="radio"' not in sec                                    # the run's auto gate is the default
+    assert "claude --resume c2c18f1c-ece6" in sec
+    assert "style=" not in sec and "<script" not in sec        # CSP: no inline style or script
