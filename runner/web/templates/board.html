@@ -57,7 +57,11 @@
       <div class="muted small">{% if sched.queued %}{{ sched.queued|length }} job{{ 's' if sched.queued|length != 1 }} waiting; next:
         <b>{{ head.mkey }}</b>{% if head.resume_of %} (resumes run {{ head.resume_of }}){% endif %}.{% else %}Nothing is queued.{% endif %}</div>
     </div>
-    <button type="button" class="primary" id="sched-resume">Resume scheduler</button>
+    <div class="pause-act">
+      <button type="button" class="primary" id="sched-resume">Resume scheduler</button>
+      <button type="button" id="sched-cancel" hidden>Cancel</button>
+    </div>
+    <p class="pause-msg small" id="sched-msg" role="status" hidden></p>
   </div>
   {% endif %}
   {% if sched.last_error %}<p class="banner err">{{ sched.last_error }}</p>{% endif %}

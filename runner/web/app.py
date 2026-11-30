@@ -155,8 +155,10 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
         h["Cross-Origin-Opener-Policy"] = "same-origin"
         if is_https(request):
             h["Strict-Transport-Security"] = "max-age=31536000"
-        if not path.startswith("/static/"):
-            h["Cache-Control"] = "no-store"
+        # Static files revalidate on each load (a cheap 304 by ETag), so a
+        # deploy's new script reaches a browser at once instead of after a
+        # heuristic cache lifetime.
+        h["Cache-Control"] = "no-cache" if path.startswith("/static/") else "no-store"
         return resp
 
     @app.get("/login", response_class=HTMLResponse)

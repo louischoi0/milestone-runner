@@ -282,8 +282,16 @@ def test_board_shows_why_the_scheduler_is_paused_and_a_resume_button():
     assert "paused since 11-30 02:41 UTC" in ban and "EK" in ban and "run 77" in ban and "queued again" in ban
     assert "2 jobs waiting" in ban and "resumes run 77" in ban
     assert 'data-next="EK (resumes run 77)"' in html and "/static/board.js" in html
+    assert 'id="sched-cancel"' in html and 'id="sched-msg"' in html
     html = get({"at": at, "by": "operator", "item": None})
     assert "paused by the operator" in html
+
+
+def test_static_files_revalidate_and_board_js_has_no_dialog():
+    r = client().get("/static/board.js")
+    assert r.status_code == 200 and r.headers["cache-control"] == "no-cache" and "etag" in r.headers
+    assert "confirm(" not in r.text            # a suppressed dialog would make the button a silent no-op
+    assert client().get("/login").headers["cache-control"] == "no-store"
 
 
 def test_milestone_page_shows_the_overview_above_work_status():

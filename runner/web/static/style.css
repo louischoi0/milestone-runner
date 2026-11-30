@@ -217,6 +217,9 @@ details.group[open] summary h2::before { content: "▾"; }
 .pause-text { flex: 1 1 320px; min-width: 0; }
 .pause-text b { color: var(--err); }
 .pause-text .small { margin-top: var(--s1); }
+.pause-act { display: flex; gap: var(--s2); }
+.pause-msg { flex: 1 0 100%; margin: 0; color: var(--ink-2); }
+.pause-msg.err { color: var(--err); }
 
 /* ---- lists --------------------------------------------------------------- */
 ul.list, ol.list { list-style: none; padding: 0; margin: 0; }
@@ -350,7 +353,8 @@ ol.log { list-style: none; padding: 0; margin: 0; }
   table.items tr { border-bottom: 1px solid var(--line); padding: var(--s2) 0; }
   table.items td { border: 0; padding: 2px var(--s4); }
   .resume-go .spacer { display: none; }
-  .resume-go button, .pause-banner button { width: 100%; }
+  .resume-go button, .pause-act { width: 100%; }
+  .pause-act button { flex: 1; }
   .inline-field select { min-width: 0; }
 }
 .go-form label.check { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2); font-weight: 500; color: var(--ink); }
