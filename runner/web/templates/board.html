@@ -11,21 +11,68 @@
   <progress class="bar" value="{{ m.stages_landed }}" max="{{ m.stages_planned }}"></progress>
   {% endif %}
   <div class="badges">
+    {% if m.key in qtag %}{% if qtag[m.key] == 'running' %}<span class="badge qtag run">queue · running</span>{% else %}<span class="badge qtag">queued {{ qtag[m.key] }}</span>{% endif %}{% endif %}
+    {% if m.key in live_keys and qtag.get(m.key) != 'running' %}<span class="badge qtag run">session open</span>{% endif %}
     {% if m.eff_status in ('open','paused','written','branch-only') and m.open_items %}<span class="badge wait">{{ m.open_items }} open item{{ 's' if m.open_items != 1 }}</span>{% endif %}
+    {% if m.stage_now %}<span class="badge qtag run">{{ m.stage_now }}</span>{% endif %}
+    {% if m.md_differs %}<span class="badge conflict" title="the md documents say {{ m.md_status }}; the work status is kept in the runner's store">md: {{ m.md_status }}</span>{% endif %}
     {% if m.problems %}<span class="badge parse">parse</span>{% endif %}
-    {% if m.status_conflict %}<span class="badge conflict" title="register: {{ m.status }}; order header: {{ m.header_status }}">header {{ m.header_status }}</span>{% endif %}
-    {% if m.eff_status != m.status %}<span class="badge conflict">register {{ m.status }}</span>{% endif %}
     <span class="date">{{ m.last }}</span>
   </div>
 </a>
 {% endmacro %}
 {% block body %}
 {% if sched %}
-<a class="banner {{ 'live' if sched.state == 'running' else 'muted-banner' }}" href="/queue">Scheduler {{ sched.state }}{% if sched.current %}: {{ sched.current.mkey }}{% endif %} · {{ sched.queued|length }} queued →</a>
+<section class="panel sched-panel" id="scheduler">
+  <div class="sched-head">
+    <h2>Scheduler</h2>
+    <span class="pill {{ 'ok' if sched.online else 'st-open' }}">{{ 'online' if sched.online else 'offline' }}</span>
+    <span class="pill sched-{{ sched.state }}">{{ sched.state }}</span>
+    {% if sched.last_tick %}<span class="muted small">checked {{ sched.last_tick.strftime('%H:%M:%S') }} UTC</span>{% endif %}
+    <a class="more" href="/queue">Queue page →</a>
+  </div>
+  {% if sched.last_error %}<p class="banner err">{{ sched.last_error }}</p>{% endif %}
+  {% if sched.waiting_on %}<p class="muted">{{ sched.waiting_on }}</p>{% endif %}
+  <div class="split">
+    <div>
+      <h3>In progress <span class="count">{{ active|length }}</span></h3>
+      {% if active %}
+      <ul class="list compact">
+        {% for a in active %}
+        <li><a class="mid" href="/m/{{ a.mkey }}">{{ a.mkey }}</a>
+          {{ 'whole milestone' if a.sid == 'ALL' else a.sid }}
+          <span class="pill run-{{ a.state }}">{{ a.state }}</span>
+          <span class="badge">{{ 'scheduler' if sched.current and sched.current.run_id == a.id else 'go ahead' }}</span>
+          {% if a.auto_gate %}<span class="badge wait">auto gate</span>{% endif %}
+          <a href="/runs/{{ a.id }}">run →</a></li>
+        {% endfor %}
+      </ul>
+      {% else %}<p class="muted">No session open.</p>{% endif %}
+      {% if ext_sessions %}
+      <h3>Sessions outside the runner <span class="count">{{ ext_sessions|length }}</span></h3>
+      <ul class="list compact">
+        {% for x in ext_sessions %}
+        <li><a class="mid" href="/m/{{ x.mkey }}">{{ x.mkey }}</a> <code>{{ x.branch or '' }}</code>
+          <span class="muted">session {{ x.session[:12] }} · last seen {{ x.last_seen.strftime('%m-%d %H:%M') }}</span></li>
+        {% endfor %}
+      </ul>
+      {% endif %}
+    </div>
+    <div>
+      <h3>Queue <span class="count">{{ sched.queued|length }}</span></h3>
+      {% if sched.queued %}
+      <ol class="list compact">
+        {% for i in sched.queued %}
+        <li><a class="mid" href="/m/{{ i.mkey }}">{{ i.mkey }}</a> {{ titles.get(i.mkey, '')[:60] }}
+          <span class="muted">· {{ 'whole milestone' if i.scope == 'ALL' else i.scope }}</span>
+          {% if i.auto_gate %}<span class="badge wait">auto gate</span>{% endif %}</li>
+        {% endfor %}
+      </ol>
+      {% else %}<p class="muted">Nothing queued.</p>{% endif %}
+    </div>
+  </div>
+</section>
 {% endif %}
-{% for a in active %}
-<a class="banner live" href="/runs/{{ a.id }}">Run {{ a.id }}: {{ a.mkey }} {{ 'whole milestone' if a.sid == 'ALL' else a.sid }} is {{ a.state }} →</a>
-{% endfor %}
 <section class="summary">
   <div><b>{{ total }}</b><span>milestones</span></div>
   <div><b>{{ not_closed }}</b><span>not closed</span></div>

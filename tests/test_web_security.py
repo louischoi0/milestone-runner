@@ -22,6 +22,12 @@ class FakeStore:
     def issues(self, snap, type_=None, mkey=None):
         return []
 
+    def ms_states(self):
+        return {}
+
+    def ms_sessions(self, open_only=True):
+        return []
+
 
 def client(api_key=KEY):
     cfg = dataclasses.replace(config_mod.load(), api_key=api_key, web_host="127.0.0.1")
@@ -85,3 +91,52 @@ def test_plain_http_behind_the_proxy_is_redirected_to_https():
     assert r.status_code == 308
     assert r.headers["location"] == "https://workflow.kdbs.dev/login"
     assert COOKIE not in r.cookies
+
+
+def test_board_tags_queued_and_running_milestones():
+    import dataclasses
+    from types import SimpleNamespace
+    from runner import config as config_mod
+    from runner.web.app import create_app
+
+    class Sched:
+        def status(self):
+            return {"state": "running", "paused": False, "online": True, "last_tick": None,
+                    "current": {"mkey": "ZZ", "run_id": 2}, "history": [],
+                    "queued": [{"mkey": "YY", "scope": "ALL", "auto_gate": True}, {"mkey": "XX", "scope": "XX-S1", "auto_gate": False}],
+                    "waiting_on": None, "last_error": None}
+
+    class Store2(FakeStore):
+        def milestones(self, snap):
+            base = FakeStore().milestones(snap)[0]
+            return [dict(base, key=k, mid=k, title=k) for k in ("ZZ", "YY", "XX", "WW")]
+
+    class Ex:
+        def active_runs(self):
+            return [SimpleNamespace(mkey="WW", id=1, sid="ALL", state="running", auto_gate=False),
+                    SimpleNamespace(mkey="ZZ", id=2, sid="ALL", state="idle", auto_gate=True)]
+
+    cfg = dataclasses.replace(config_mod.load(), api_key=None, web_host="127.0.0.1")
+    app = create_app(cfg, Store2(), None, start_sync=False, executor=Ex(), scheduler=Sched())
+    html = TestClient(app).get("/").text
+    card = lambda k: html.split(f'data-key="{k}"')[1].split("</a>")[0]
+    assert "queue · running" in card("ZZ")
+    assert "queued #1" in card("YY") and "queued #2" in card("XX")
+    assert "session open" in card("WW") and "queued #" not in card("WW")
+    panel = html.split('id="scheduler"')[1].split("</section>")[0]
+    assert "online" in panel and "In progress" in panel
+    prog = panel.split("In progress")[1].split("Queue")[0]
+    assert "WW" in prog and "go ahead" in prog and "ZZ" in prog and "scheduler" in prog
+    q = panel.split("<h3>Queue")[1]
+    assert q.index("YY") < q.index("XX") and "auto gate" in q
+
+
+def test_same_origin_post_behind_the_tunnel_is_accepted():
+    c = client()
+    h = {"x-api-key": KEY, "host": "127.0.0.1:8740"}
+    r = c.post("/api/sync", headers={**h, "origin": "https://workflow.kdbs.dev"})
+    assert r.status_code != 403                       # the public name is the same origin
+    r = c.post("/api/sync", headers={**h, "origin": "https://evil.example"})
+    assert r.status_code == 403
+    r = c.post("/api/sync", headers={**h, "origin": "http://127.0.0.1:8740"})
+    assert r.status_code != 403                       # the local address too

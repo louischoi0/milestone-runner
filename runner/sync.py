@@ -50,12 +50,15 @@ class Syncer:
                 latest = self.store.latest()
                 if latest and latest["commit"] == sha and not force:
                     st.last_commit, st.last_snap, st.last_error = sha, latest["id"], None
+                    self._seed()
                     return {"changed": False, "commit": sha, "snap": latest["id"]}
                 t0 = time.monotonic()
                 snap = parse_all(sha, self.mirror.reader(sha))
                 ms = int((time.monotonic() - t0) * 1000)
                 sid = self.store.write_snapshot(snap, duration_ms=ms)
                 self.store.prune(self.cfg.keep_snapshots)
+
+                self._seed()
                 st.parses += 1
                 st.last_commit, st.last_snap, st.last_parse_ms, st.last_error = sha, sid, ms, None
                 st.changed.set()
@@ -66,6 +69,14 @@ class Syncer:
                 st.last_error = f"{type(e).__name__}: {e}"
                 log.exception("sync failed")
                 return {"changed": False, "error": st.last_error}
+
+    def _seed(self) -> None:
+        """Work status lives in the store: a milestone gets its state from the
+        md once, when it is first seen, and never again after."""
+        from .msstate import MsState
+        n = MsState(self.store).seed_latest()
+        if n:
+            log.info("seeded the work status of %d milestone(s) from the md", n)
 
     def loop(self, stop: threading.Event) -> None:
         while not stop.is_set():

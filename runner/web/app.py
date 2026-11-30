@@ -7,6 +7,7 @@ import asyncio
 import hashlib
 import json
 import hmac
+import os
 import threading
 import time
 from collections import defaultdict, deque
@@ -24,6 +25,7 @@ from ..store import Store, StoreError
 from ..sync import Syncer
 from ..executor import ACTIVE_STATES, ALL_STAGES, Executor
 from ..scheduler import Scheduler
+from ..msstate import EventError, MsState
 
 HERE = Path(__file__).parent
 COOKIE = "runner_session"
@@ -45,6 +47,9 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
     app.mount("/static", StaticFiles(directory=HERE / "static"), name="static")
     templates = Jinja2Templates(directory=HERE / "templates")
     templates.env.globals.update(github=cfg.github_web, branch=cfg.branch)
+    ms = MsState(store)
+    if executor is not None:
+        executor.ms = ms
 
     def short(sha):
         return (sha or "")[:9]
@@ -74,6 +79,19 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
             return hmac.compare_digest(key.encode(), cfg.api_key.encode())
         return hmac.compare_digest((request.cookies.get(COOKIE) or "").encode(), session_token.encode())
 
+    # Behind the tunnel the request's Host is the local address cloudflared
+    # forwards to, not the name the browser used, so the public names are
+    # listed (RUNNER_PUBLIC_HOSTS) beside the Host and X-Forwarded-Host.
+    public_hosts = {h.strip().lower() for h in
+                    os.environ.get("RUNNER_PUBLIC_HOSTS", "workflow.kdbs.dev").split(",") if h.strip()}
+
+    def same_origin_hosts(request: Request) -> set[str]:
+        hs = set(public_hosts)
+        for h in (request.headers.get("host"), request.headers.get("x-forwarded-host")):
+            if h:
+                hs.add(h.lower())
+        return hs
+
     def is_https(request: Request) -> bool:
         return request.headers.get("x-forwarded-proto") == "https" or request.url.scheme == "https"
 
@@ -88,7 +106,7 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
         public = path == "/login" or path.startswith("/static/")
         if request.method not in ("GET", "HEAD", "OPTIONS"):
             origin = request.headers.get("origin")
-            if origin and origin.split("://", 1)[-1] != request.headers.get("host", ""):
+            if origin and origin.split("://", 1)[-1].lower() not in same_origin_hosts(request):
                 return JSONResponse({"error": "cross-origin request refused"}, status_code=403)
         if not public and not authorised(request):
             if path.startswith("/api/") or path == "/events" or \
@@ -154,6 +172,12 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
             raise HTTPException(503, "no snapshot yet: the first sync has not finished")
         return latest
 
+    def ms_states_safe() -> dict:
+        try:
+            return ms.states()
+        except StoreError:
+            return {}
+
     def page(request: Request, name: str, ctx: dict, status_code: int = 200):
         st = syncer.state if syncer else None
         ctx = {"sync": st, **ctx}
@@ -172,17 +196,40 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
     def board(request: Request):
         snap = snapshot()
         ms = store.milestones(snap["id"])
+        states = ms_states_safe()
+        for m in ms:
+            st = states.get(m["key"])
+            m["md_status"] = m["eff_status"]
+            if st:      # the store holds the work status; the md only seeds it
+                m["eff_status"] = st["status"]
+                m["stages_landed"] = len(st["landed"])
+                m["stage_now"] = st["stage"]
+            m["md_differs"] = bool(st) and st["status"] != m["md_status"]
         groups = {s: [] for s in STATUSES}
         for m in ms:
             groups.setdefault(m["eff_status"], []).append(m)
         waiting = sum(1 for m in ms if m["eff_status"] in NOT_CLOSED and m["open_items"])
         act = executor.active_runs() if executor else []
         sched = scheduler.status() if scheduler else None
+        # mkey -> its place in the work queue ("queued" items numbered in order)
+        qtag: dict[str, str] = {}
+        if sched:
+            if sched["current"]:
+                qtag[sched["current"]["mkey"]] = "running"
+            for n, i in enumerate(sched["queued"], start=1):
+                qtag.setdefault(i["mkey"], f"#{n}")
+        live_keys = {r.mkey for r in act}
+        try:
+            ext = [x for x in store.ms_sessions() if x["source"] == "session"]
+        except StoreError:
+            ext = []
+        live_keys |= {x["mkey"] for x in ext}
+        titles = {m["key"]: m["title"] for m in ms}
         return page(request, "board.html", {
             "snap": snap, "groups": groups, "closed_groups": CLOSED_GROUPS,
             "total": len(ms), "waiting": waiting,
             "not_closed": sum(1 for m in ms if m["eff_status"] in NOT_CLOSED),
-            "active": act, "sched": sched,
+            "active": act, "sched": sched, "qtag": qtag, "live_keys": live_keys, "titles": titles, "ext_sessions": ext,
         })
 
     # -- W2 milestone ------------------------------------------------------
@@ -198,13 +245,23 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
         issues = store.issues(snap["id"], mkey=key)
         gaps = [i for i in store.issues(snap["id"], "gap") if i["mkey"] == m["mid"]]
         runs = store.runs(mkey=key, limit=20)
+        state = ms.view(key)
+        if state["status"]:
+            landed_set = set(state["landed"])
+            for st_ in stages:
+                st_["md_landed"] = st_["landed"]
+                st_["landed"] = st_["sid"] in landed_set
+                st_["now"] = st_["sid"] == state["stage"]
+            m["md_status"], m["eff_status"] = m["eff_status"], state["status"]
+            m["stages_landed"] = sum(1 for x in stages if x["landed"])
+        nxt = next((s for s in stages if s["planned"] and not s["landed"]), None)
         active = executor.active_for(key) if executor else None
         queued = [i for i in store.queue_items(("queued", "running")) if i["mkey"] == key] if scheduler else []
-        nxt = next((s for s in stages if s["planned"] and not s["landed"]), None)
         return page(request, "milestone.html", {
             "snap": snap, "m": m, "stages": stages, "items": items,
             "problems": [i for i in issues if i["type"] == "parse"], "gaps": gaps,
             "runs": runs, "active": active, "next_stage": nxt, "can_run": executor is not None,
+            "state": state,
             "queued": queued, "can_queue": scheduler is not None,
         })
 
@@ -309,7 +366,7 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
     def api_queue():
         st = need_scheduler().status()
         conv = lambda d: d and {k: (v.isoformat() if hasattr(v, "isoformat") else v) for k, v in d.items()}
-        return {**st, "current": conv(st["current"]), "queued": [conv(i) for i in st["queued"]],
+        return {**st, "last_tick": st["last_tick"] and st["last_tick"].isoformat(), "current": conv(st["current"]), "queued": [conv(i) for i in st["queued"]],
                 "history": [conv(i) for i in st["history"]]}
 
     @app.post("/api/queue/{qid}/move")
@@ -459,6 +516,42 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
         except RuntimeError as e:
             raise HTTPException(409, str(e))
         return {"ok": True, "run": run.id}
+
+    # -- milestone status API (the store is its source of truth) -----------
+
+    @app.get("/api/ms")
+    def api_ms_all():
+        return {k: {"status": v["status"], "stage": v["stage"], "landed": v["landed"],
+                    "updated_at": v["updated_at"].isoformat(), "source": v["source"]}
+                for k, v in ms.states().items()}
+
+    @app.get("/api/ms/{key}")
+    def api_ms(key: str):
+        v = ms.view(key)
+        if v["status"] is None:
+            raise HTTPException(404, f"no status recorded for {key}")
+        return v
+
+    @app.post("/api/ms/{key}/events")
+    async def api_ms_event(key: str, body: dict = Body(...)):
+        allowed = ("kind", "stage", "commit", "ref", "status", "run_id", "session", "note", "branch",
+                   "worktree", "source")
+        extra = set(body) - set(allowed)
+        if extra:
+            raise HTTPException(400, f"unknown field(s): {', '.join(sorted(extra))}")
+        src = body.get("source", "session")
+        if src not in ("session", "operator"):
+            raise HTTPException(400, "source is session or operator")
+        try:
+            run_id = int(body["run_id"]) if body.get("run_id") not in (None, "") else None
+            v = await asyncio.to_thread(
+                ms.apply, key, str(body.get("kind", "")), source=src,
+                **{k: (str(body[k])[:1000] if body.get(k) not in (None, "") else None)
+                   for k in ("stage", "commit", "ref", "status", "session", "note", "branch", "worktree")},
+                run_id=run_id)
+        except (EventError, ValueError) as e:
+            raise HTTPException(400, str(e))
+        return v
 
     # -- JSON API ----------------------------------------------------------
 

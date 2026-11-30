@@ -1,0 +1,143 @@
+#!/usr/bin/env -S python3 -I
+"""msync - report a milestone's work status to the milestone runner.
+
+The runner's kdbs store is the source of truth for milestone work status and
+history; the md documents hold the content. A session working a milestone
+outside the runner reports each step with this command (ckdbs
+docs/rules/rule-milestone-runner-sync.md).
+
+  msync DY session-start                 the session starts working DY
+  msync DY opened                        a written order is opened
+  msync DY stage-started --stage DY-S1
+  msync DY stage-landed  --stage DY-S1 --commit 7a4b1a50a
+  msync DY stage-stopped --stage DY-S1 --note "suite red after three fixes"
+  msync DY paused | resumed
+  msync DY closed [--status closed-narrow] [--commit <sha>]
+  msync DY landed --ref dev --commit <sha>     merged into dev and pushed
+  msync DY pushed --ref main --commit <sha>    a push the operator asked for
+  msync DY note --note "..."
+  msync DY session-end
+  msync status DY        print the recorded status
+  msync ping             is the runner reachable
+
+Bypass (--bypass on|off, or MSYNC_BYPASS; default on): on, a runner that is
+down or refuses the event does not stop the work - msync prints
+"msync: not recorded" and exits 0, and the session says so in its report.
+Off, sync is required: msync exits 3 and the session stops at that step.
+
+Environment: RUNNER_URL (default http://127.0.0.1:8740), RUNNER_API_KEY (else
+read from ~/.config/milestone-runner/web.env), RUNNER_RUN_ID (set inside a
+runner run), CLAUDE_SESSION_ID (the session id, when the harness sets it).
+"""
+
+import argparse
+import json
+import os
+import socket
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+KINDS = ["session-start", "session-heartbeat", "session-end", "opened", "paused", "resumed", "stage-started",
+         "stage-landed", "stage-stopped", "closed", "landed", "pushed", "note", "status"]
+
+
+def key_from_env() -> str:
+    k = os.environ.get("RUNNER_API_KEY")
+    if k:
+        return k
+    f = Path.home() / ".config" / "milestone-runner" / "web.env"
+    try:
+        for line in f.read_text().splitlines():
+            if line.startswith("RUNNER_API_KEY="):
+                return line.split("=", 1)[1].strip()
+    except OSError:
+        pass
+    return ""
+
+
+def git(*args: str) -> str:
+    try:
+        return subprocess.run(["git", *args], capture_output=True, text=True, timeout=5).stdout.strip()
+    except Exception:
+        return ""
+
+
+def session_id() -> str:
+    for k in ("CLAUDE_SESSION_ID", "CLAUDE_CODE_SESSION_ID"):
+        if os.environ.get(k):
+            return os.environ[k]
+    top = git("rev-parse", "--show-toplevel") or os.getcwd()
+    return f"cli:{socket.gethostname()}:{top}"
+
+
+def call(method: str, path: str, body=None, timeout: float = 5.0):
+    url = os.environ.get("RUNNER_URL", "http://127.0.0.1:8740").rstrip("/") + path
+    data = None if body is None else json.dumps(body).encode()
+    req = urllib.request.Request(url, data=data, method=method,
+                                 headers={"X-API-Key": key_from_env(), "Content-Type": "application/json",
+                                          "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read() or b"{}")
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog="msync", description=__doc__.split("\n\n")[0],
+                                 formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__)
+    ap.add_argument("key", help="milestone key (DY), or 'status' / 'ping'")
+    ap.add_argument("kind", nargs="?", help="event kind, or the key after 'status'")
+    for f in ("stage", "commit", "ref", "status", "note", "session", "branch", "worktree"):
+        ap.add_argument(f"--{f}")
+    ap.add_argument("--bypass", choices=["on", "off"], default=os.environ.get("MSYNC_BYPASS", "on"))
+    a = ap.parse_args(argv)
+
+    def fail(msg: str) -> int:
+        if a.bypass == "on":
+            print(f"msync: not recorded (bypass on): {msg}", file=sys.stderr)
+            return 0
+        print(f"msync: FAILED (bypass off, sync is required): {msg}", file=sys.stderr)
+        return 3
+
+    try:
+        if a.key == "ping":
+            r = call("GET", "/api/queue")
+            print(f"msync: runner reachable; scheduler {r.get('state')}")
+            return 0
+        if a.key == "status":
+            if not a.kind:
+                ap.error("status needs a milestone key")
+            print(json.dumps(call("GET", f"/api/ms/{a.kind}"), indent=2, ensure_ascii=False))
+            return 0
+        if a.kind not in KINDS:
+            ap.error(f"kind must be one of: {', '.join(KINDS)}")
+        body = {"kind": a.kind, "session": a.session or session_id(), "source": "session"}
+        for f in ("stage", "commit", "ref", "status", "note"):
+            if getattr(a, f):
+                body[f] = getattr(a, f)
+        if a.kind.startswith("session-"):
+            body["branch"] = a.branch or git("rev-parse", "--abbrev-ref", "HEAD") or None
+            body["worktree"] = a.worktree or git("rev-parse", "--show-toplevel") or None
+        if os.environ.get("RUNNER_RUN_ID"):
+            body["run_id"] = os.environ["RUNNER_RUN_ID"]
+        r = call("POST", f"/api/ms/{a.key}/events", {k: v for k, v in body.items() if v is not None})
+        tail = f", working on {r['stage']}" if r.get("stage") else ""
+        print(f"msync: {a.key} {a.kind} recorded; status {r.get('status')}{tail}, "
+              f"{len(r.get('landed') or [])} stage(s) landed")
+        return 0
+    except urllib.error.HTTPError as e:
+        try:
+            detail = json.loads(e.read()).get("error", "")
+        except Exception:
+            detail = ""
+        if e.code == 400:
+            print(f"msync: refused: {detail}", file=sys.stderr)   # a malformed event is never bypassed
+            return 2
+        return fail(f"HTTP {e.code} {detail}")
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        return fail(str(getattr(e, "reason", e)))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

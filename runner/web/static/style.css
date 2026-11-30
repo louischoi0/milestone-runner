@@ -192,3 +192,13 @@ ol.log { list-style: none; padding: 0; margin: 0; }
 ol.list.queue li { display: grid; gap: 4px; }
 .banner.muted-banner { display: block; margin: 0 0 12px; border-radius: 8px; background: var(--chip); color: var(--muted); }
 button[disabled] { opacity: 0.5; cursor: not-allowed; }
+
+.badge.qtag { background: var(--chip); color: var(--accent); border: 1px solid var(--accent); }
+.badge.qtag.run { background: var(--warn-bg); color: var(--open); border-color: transparent; }
+
+.sched-panel h2 { margin: 0; }
+.sched-panel h3 { font-size: 0.95rem; margin: 10px 0 6px; }
+.sched-head .more { margin-left: auto; }
+.small { font-size: 0.78rem; }
+
+.timeline li.now::before { background: var(--warn-bg); border-color: var(--open); }

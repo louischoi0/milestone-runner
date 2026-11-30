@@ -67,6 +67,17 @@ SCHEMA: dict[str, str] = {
                   "resume_of int64 NULL, added_at timestamp, started_at timestamp NULL, "
                   "ended_at timestamp NULL, outcome varchar(256) NULL",
     "scheduler": "id int64, paused bool, updated_at timestamp",
+    # Milestone work status and history: the store is their source of truth
+    # (the md documents stay the source of the content). ms_state.id is
+    # derived from the key (mkey_id); ms_event / ms_session ids are issued.
+    "ms_state": "id int64, mkey varchar(16), status varchar(24), stage varchar(32) NULL, landed varchar(512), "
+                "updated_at timestamp, source varchar(24), seeded_from varchar(48) NULL",
+    "ms_event": "id int64, mkey varchar(16), at timestamp, kind varchar(24), stage varchar(32) NULL, "
+                "commit varchar(48) NULL, ref varchar(64) NULL, status varchar(24) NULL, run_id int64 NULL, "
+                "session varchar(64) NULL, source varchar(24), note varchar(1024) NULL",
+    "ms_session": "id int64, mkey varchar(16), session varchar(64), source varchar(24), branch varchar(64) NULL, "
+                  "worktree varchar(256) NULL, run_id int64 NULL, started_at timestamp, last_seen timestamp, "
+                  "ended_at timestamp NULL, note varchar(256) NULL",
 }
 SNAPSHOT_TABLES = ("milestone", "stage", "item", "issue", "text_chunk")
 
@@ -124,6 +135,17 @@ def chunks(text: str, limit: int = CHUNK_BYTES) -> list[str]:
     if cur or not parts:
         parts.append("".join(cur))
     return parts
+
+
+def mkey_id(mkey: str) -> int:
+    """A stable tuple key for a milestone key: `DY` -> 13301, `AM.2` -> 4002."""
+    base, _, n = mkey.partition(".")
+    if len(base) != 2 or not base.isalpha() or not base.isupper():
+        raise ValueError(f"not a milestone key: {mkey!r}")
+    k = int(n) if n else 1
+    if not 1 <= k <= 99:
+        raise ValueError(f"not a milestone key: {mkey!r}")
+    return ((ord(base[0]) - 64) * 27 + (ord(base[1]) - 64)) * 100 + k
 
 
 def micros(dt: datetime) -> int:
@@ -244,7 +266,7 @@ class Store:
     def tables(self) -> set[str]:
         return {r["name"] for r in self.query("SELECT name FROM sys.tables")}
 
-    RUN_TABLES = ("run", "event", "approval", "queue_item", "scheduler")
+    RUN_TABLES = ("run", "event", "approval", "queue_item", "scheduler", "ms_state", "ms_event", "ms_session")
 
     def ensure_schema(self) -> list[str]:
         have = self.tables()
@@ -535,6 +557,57 @@ class Store:
             self.execute("UPDATE scheduler SET paused = ?, updated_at = ? WHERE id = 1", [p_bool(paused), p_ts(at)])
         else:
             self.execute("INSERT INTO scheduler (id, paused, updated_at) VALUES (1, ?, ?)", [p_bool(paused), p_ts(at)])
+
+    # -- milestone status and history (source of truth) ---------------------
+
+    def ms_states(self) -> dict[str, dict]:
+        return {r["mkey"]: r for r in self.query("SELECT * FROM ms_state ORDER BY id")}
+
+    def ms_state(self, mkey: str) -> Optional[dict]:
+        rows = self.query("SELECT * FROM ms_state WHERE id = ?", [p_int(mkey_id(mkey))])
+        return rows[0] if rows else None
+
+    def ms_state_put(self, st: dict) -> None:
+        vals = [p_text(st["status"]), p_text(st.get("stage")), p_text(",".join(st.get("landed") or [])),
+                p_ts(st["updated_at"]), p_text(st["source"]), p_text(st.get("seeded_from"))]
+        if self.ms_state(st["mkey"]) is None:
+            self.execute("INSERT INTO ms_state (id, mkey, status, stage, landed, updated_at, source, seeded_from) "
+                         "VALUES (?, ?, ?, ?, ?, ?, ?, ?)", [p_int(mkey_id(st["mkey"])), p_text(st["mkey"]), *vals])
+        else:
+            self.execute("UPDATE ms_state SET status = ?, stage = ?, landed = ?, updated_at = ?, source = ?, "
+                         "seeded_from = ? WHERE id = ?", [*vals, p_int(mkey_id(st["mkey"]))])
+
+    def ms_event_insert(self, e: dict) -> None:
+        nul = lambda v: (kwp.T_INT64, 0, None) if v is None else p_int(v)
+        self.execute("INSERT INTO ms_event (id, mkey, at, kind, stage, commit, ref, status, run_id, session, source, "
+                     "note) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                     [p_int(e["id"]), p_text(e["mkey"]), p_ts(e["at"]), p_text(e["kind"]), p_text(e.get("stage")),
+                      p_text(e.get("commit")), p_text(e.get("ref")), p_text(e.get("status")), nul(e.get("run_id")),
+                      p_text(e.get("session")), p_text(e["source"]),
+                      p_text(None if not e.get("note") else fit(e["note"], 3000))])
+
+    def ms_events(self, mkey: Optional[str] = None, limit: int = 200) -> list[dict]:
+        if mkey:
+            return self.query(f"SELECT * FROM ms_event WHERE mkey = ? ORDER BY id DESC LIMIT {int(limit)}",
+                              [p_text(mkey)])
+        return self.query(f"SELECT * FROM ms_event ORDER BY id DESC LIMIT {int(limit)}")
+
+    def ms_session_put(self, s_: dict) -> None:
+        nul = lambda v: (kwp.T_INT64, 0, None) if v is None else p_int(v)
+        if self.query("SELECT id FROM ms_session WHERE id = ?", [p_int(s_["id"])]):
+            self.execute("UPDATE ms_session SET last_seen = ?, ended_at = ?, note = ? WHERE id = ?",
+                         [p_ts(s_["last_seen"]), p_ts(s_.get("ended_at")), p_text(s_.get("note")), p_int(s_["id"])])
+        else:
+            self.execute("INSERT INTO ms_session (id, mkey, session, source, branch, worktree, run_id, started_at, "
+                         "last_seen, ended_at, note) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                         [p_int(s_["id"]), p_text(s_["mkey"]), p_text(s_["session"]), p_text(s_["source"]),
+                          p_text(s_.get("branch")), p_text(s_.get("worktree")), nul(s_.get("run_id")),
+                          p_ts(s_["started_at"]), p_ts(s_["last_seen"]), p_ts(s_.get("ended_at")),
+                          p_text(s_.get("note"))])
+
+    def ms_sessions(self, open_only: bool = True) -> list[dict]:
+        rows = self.query("SELECT * FROM ms_session ORDER BY id DESC LIMIT 500")
+        return [r for r in rows if not open_only or r["ended_at"] is None]
 
     def text(self, snap: int, owner: str) -> str:
         rows = self._in_snap("text_chunk", snap, "part, body", "owner = ?", [p_text(owner)], order="part")

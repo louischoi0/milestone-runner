@@ -170,6 +170,7 @@ class Executor:
         self.limits = limits
         self.cli_path = cli_path
         self.runs: dict[int, Run] = {}
+        self.ms = None          # MsState: work status and history, fed by every run
         self._ids_ready = False
         self._next_event = 1
         self._next_approval = 1
@@ -239,7 +240,8 @@ class Executor:
             raise RuntimeError(f"run {busy.id} is already active on {mkey}; its worktree takes one session at a time")
         await asyncio.to_thread(self._init_ids)
         branch, wt = await asyncio.to_thread(self.prepare_worktree, mid)
-        run_id = int(time.time() * 1000)
+        run_id = max(int(time.time() * 1000), await asyncio.to_thread(self.store.max_id, "run") + 1,
+                     max(self.runs, default=0) + 1)
         if resume_of:
             prompt = note.strip() or "The runner restarted. Report where you are, then continue."
             prompt += "\n" + (AUTO_GATE_ON.format(run=run_id) if auto_gate else AUTO_GATE_OFF)
@@ -285,6 +287,16 @@ class Executor:
         a.answer, a.note = ("allow" if allow else "deny"), note
         if not a.future.done():
             a.future.set_result((allow, note))
+
+    async def _record(self, run: Run, kind: str, **kw) -> None:
+        if self.ms is None:
+            return
+        try:
+            await asyncio.to_thread(self.ms.apply, run.mkey, kind, source="runner", run_id=run.id,
+                                    session=f"run-{run.id}", **kw)
+        except Exception as e:
+            run.last_error = f"status not recorded ({kind}): {e}"
+            log.exception("status event %s failed", kind)
 
     # -- events --------------------------------------------------------------
 
@@ -370,14 +382,22 @@ class Executor:
             stderr=lambda line: log.debug("claude[%s]: %s", run.id, line),
         )
 
-    _END = re.compile(r"\b(MILESTONE|STAGE)\s+([A-Z]{2}(?:-S[0-9a-z-]+)?)\s+(closed|landed|stopped)(?::\s*(.*))?")
+    _END = re.compile(r"\b(MILESTONE|STAGE)\s+([A-Z]{2}(?:-S[0-9a-z]+(?:-[a-z0-9]+)?)?)\s+(started|closed|landed|stopped)(?::\s*(.*))?")
 
-    def _markers(self, run: Run, text: str) -> None:
+    def _markers(self, run: Run, text: str) -> list[tuple]:
+        """Reads the end markers; returns the status events they make."""
+        out = []
         for kind, ident, what, why in self._END.findall(text or ""):
-            if run.sid == ALL_STAGES and kind == "MILESTONE" and ident == run.mid:
+            ev = {"started": "stage-started", "landed": "stage-landed", "stopped": "stage-stopped"}.get(what)
+            if kind == "STAGE" and ident.startswith(run.mid + "-S") and ev:
+                out.append((ev, {"stage": ident, "note": why.strip()[:500] or None}))
+            elif kind == "MILESTONE" and ident == run.mid and what == "closed":
+                out.append(("closed", {"status": "closed"}))
+            if run.sid == ALL_STAGES and kind == "MILESTONE" and ident == run.mid and what in ("closed", "stopped"):
                 run.finished_marker = what if what != "stopped" else f"stopped: {why.strip()[:200]}"
             elif run.sid != ALL_STAGES and kind == "STAGE" and ident == run.sid and what != "started":
                 run.finished_marker = what if what != "stopped" else f"stopped: {why.strip()[:200]}"
+        return out
 
     async def _render(self, run: Run, msg: Any) -> None:
         from claude_agent_sdk import (AssistantMessage, ResultMessage, SystemMessage, TextBlock, ThinkingBlock,
@@ -400,7 +420,8 @@ class Executor:
             for b in msg.content:
                 if isinstance(b, TextBlock):
                     if not msg.parent_tool_use_id:
-                        self._markers(run, b.text)
+                        for kind, kw in self._markers(run, b.text):
+                            await self._record(run, kind, **kw)
                     await self._emit(run, "text", text=b.text, sub=bool(msg.parent_tool_use_id))
                 elif isinstance(b, ThinkingBlock):
                     if b.thinking:
@@ -457,6 +478,8 @@ class Executor:
         deadline = time.monotonic() + self.limits.max_wall_s
         try:
             await self._emit(run, "operator", text=run.prompt, first=True)
+            await self._record(run, "session-start", branch=run.branch, worktree=run.worktree,
+                               note=f"runner run {run.id}" + (" (auto gate)" if run.auto_gate else ""))
             async with ClaudeSDKClient(options=self._options(run)) as client:
                 await self._set(run, state="running")
                 await client.query(run.prompt)
@@ -536,6 +559,7 @@ class Executor:
             await self._emit(run, "error", text=run.last_error)
             await self._set(run, state="failed", ended_at=datetime.now(timezone.utc), outcome=run.last_error)
         finally:
+            await self._record(run, "session-end", note=f"run {run.state}: {run.outcome or ''}"[:250])
             for q in list(run.subscribers):
                 q.put_nowait(None)
 

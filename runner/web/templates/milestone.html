@@ -25,6 +25,33 @@
   {% if m.header_line %}<a href="{{ blob }}{{ m.order_path }}#L{{ m.header_line }}">Status header</a>{% endif %}
 </p>
 
+<section class="panel">
+  <h2>Work status <span class="muted small">kept in the runner's store; the md documents hold the content</span></h2>
+  {% if state.status %}
+  <p><span class="pill s-{{ state.status }}">{{ state.status }}</span>
+    {% if state.stage %} · working on <b>{{ state.stage }}</b>{% endif %}
+    · {{ state.landed|length }} stage(s) landed · updated {{ state.updated_at[:16]|replace('T',' ') }} UTC by {{ state.source }}
+    {% if m.md_status and m.md_status != state.status %}<span class="badge conflict">the md says {{ m.md_status }}</span>{% endif %}</p>
+  {% if state.sessions %}
+  <p>Open sessions: {% for x in state.sessions %}<code>{{ x.source }} {{ x.session[:16] }}</code>{{ ', ' if not loop.last }}{% endfor %}</p>
+  {% endif %}
+  <details>
+    <summary>History ({{ state.history|length }})</summary>
+    <ul class="list compact">
+      {% for e in state.history %}
+      <li><span class="ts">{{ e.at[:16]|replace('T',' ') }}</span> <b>{{ e.kind }}</b>
+        {% if e.stage %}{{ e.stage }}{% endif %}{% if e.status %} → {{ e.status }}{% endif %}
+        {% if e.commit %}<a href="{{ github }}/commit/{{ e.commit }}"><code>{{ e.commit[:9] }}</code></a>{% endif %}
+        {% if e.ref %}<code>{{ e.ref }}</code>{% endif %}
+        <span class="muted">{{ e.source }}{% if e.run_id %} · <a href="/runs/{{ e.run_id }}">run</a>{% endif %}{% if e.note %} · {{ e.note[:200] }}{% endif %}</span></li>
+      {% endfor %}
+    </ul>
+  </details>
+  {% else %}
+  <p class="muted">No status recorded yet; it is seeded from the md at the next sync.</p>
+  {% endif %}
+</section>
+
 {% if can_run and m.order_path %}
 <section class="panel go">
   <h2>Run a stage</h2>
@@ -77,10 +104,11 @@
 {% if stages %}
 <ol class="timeline">
   {% for s in stages %}
-  <li class="{{ 'landed' if s.landed else 'planned' }}">
+  <li class="{{ 'landed' if s.landed else 'planned' }}{{ ' now' if s.now }}">
     <div class="tl-head">
       <a href="{{ blob }}{{ m.order_path }}#L{{ s.line }}"><b>{{ s.sid }}</b></a>
-      <span class="pill {{ 'ok' if s.landed else '' }}">{{ 'landed' if s.landed else 'planned' }}</span>
+      <span class="pill {{ 'ok' if s.landed else ('run-running' if s.now else '') }}">{{ 'landed' if s.landed else ('in progress' if s.now else 'planned') }}</span>
+      {% if s.md_landed is defined and s.md_landed != s.landed %}<span class="badge conflict">md: {{ 'landed' if s.md_landed else 'not landed' }}</span>{% endif %}
       {% if not s.planned %}<span class="badge conflict">not in Stages</span>{% endif %}
       {% if s.landed_commit %}<a href="{{ github }}/commit/{{ s.landed_commit }}"><code>{{ s.landed_commit|short }}</code></a>{% endif %}
       {% if s.log_line %}<a class="muted" href="{{ blob }}{{ m.order_path }}#L{{ s.log_line }}">log</a>{% endif %}

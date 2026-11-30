@@ -45,6 +45,7 @@ class Scheduler:
         self.task: Optional[asyncio.Task] = None
         self.last_error: Optional[str] = None
         self.waiting_on: Optional[str] = None      # why the head item has not started
+        self.last_tick: Optional[datetime] = None
         self._wake = asyncio.Event()
         self._lock = asyncio.Lock()
 
@@ -59,7 +60,8 @@ class Scheduler:
             for i in await asyncio.to_thread(self.store.queue_items, ("queued", "running")):
                 if i["mkey"] == mkey and i["scope"] == scope:
                     raise ValueError(f"{mkey} ({scope}) is already {i['state']} in the queue (item {i['id']})")
-            item = {"id": int(time.time() * 1000), "mkey": mkey, "mid": mid, "scope": scope,
+            qid = max(int(time.time() * 1000), await asyncio.to_thread(self.store.max_id, "queue_item") + 1)
+            item = {"id": qid, "mkey": mkey, "mid": mid, "scope": scope,
                     "auto_gate": auto_gate, "note": note, "added_at": now(),
                     "position": await asyncio.to_thread(self._next_position)}
             await asyncio.to_thread(self.store.queue_insert, item)
@@ -112,7 +114,8 @@ class Scheduler:
         running = next((i for i in items if i["state"] == "running"), None)
         queued = [i for i in items if i["state"] == "queued"]
         state = "paused" if paused else ("running" if running else ("waiting" if queued else "idle"))
-        return {"state": state, "paused": paused, "current": running, "queued": queued,
+        online = self.task is not None and not self.task.done()
+        return {"state": state, "paused": paused, "online": online, "last_tick": self.last_tick, "current": running, "queued": queued,
                 "history": [i for i in reversed(items) if i["state"] in ("done", "failed", "stopped", "removed")][:50],
                 "waiting_on": self.waiting_on if not running else None, "last_error": self.last_error}
 
@@ -136,6 +139,7 @@ class Scheduler:
         while True:
             try:
                 await self.tick()
+                self.last_tick = now()
                 self.last_error = None
             except asyncio.CancelledError:
                 raise
