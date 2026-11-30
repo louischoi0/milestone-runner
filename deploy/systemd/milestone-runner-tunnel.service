@@ -1,0 +1,12 @@
+[Unit]
+Description=Cloudflare Tunnel workflow-kdbs (workflow.kdbs.dev -> 127.0.0.1:8740)
+After=network-online.target milestone-runner.service
+
+[Service]
+# Config and credentials: ~/.config/milestone-runner/tunnel.yml, tunnel-creds.json (0600).
+ExecStart=/home/ukjin/.local/bin/cloudflared --no-autoupdate --config %h/.config/milestone-runner/tunnel.yml tunnel run
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

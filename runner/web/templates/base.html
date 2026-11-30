@@ -12,6 +12,7 @@
   <nav>
     <a href="/" class="{{ 'on' if request.url.path == '/' }}">Board</a>
     <a href="/issues" class="{{ 'on' if request.url.path.startswith('/issues') }}">Issues</a>
+    <form method="post" action="/logout" class="logout"><button type="submit">Sign out</button></form>
   </nav>
 </header>
 {% if sync and sync.last_error %}
@@ -28,14 +29,6 @@
   {% if sync and sync.last_fetch_at %}<span>fetched {{ sync.last_fetch_at.strftime('%H:%M:%S') }} UTC</span>{% endif %}
   <span>store: kdbs v3.5.2</span>
 </footer>
-{% if snap %}
-<script>
-(function () {
-  if (!window.EventSource) return;
-  var es = new EventSource('/events');
-  es.addEventListener('snapshot', function () { location.reload(); });
-})();
-</script>
-{% endif %}
+{% if snap %}<script src="/static/app.js" defer></script>{% endif %}
 </body>
 </html>

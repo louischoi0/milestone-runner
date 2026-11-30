@@ -92,7 +92,15 @@ def main(argv=None) -> int:
     if args.cmd == "schema":
         print("created:", store.ensure_schema() or "nothing (all present)")
         return 0
-    store.ensure_schema()
+    for attempt in range(30):          # the store unit may still be starting
+        try:
+            store.ensure_schema()
+            break
+        except Exception:
+            if attempt == 29:
+                raise
+            import time
+            time.sleep(1)
     if args.cmd == "sync":
         r = Syncer(cfg, store, mirror).run_once(force=args.force)
         print(r)
@@ -103,7 +111,8 @@ def main(argv=None) -> int:
         import uvicorn
         from .web.app import create_app
         app = create_app(cfg, store, Syncer(cfg, store, mirror))
-        uvicorn.run(app, host=cfg.web_host, port=cfg.web_port, log_level="info")
+        uvicorn.run(app, host=cfg.web_host, port=cfg.web_port, log_level="info",
+                    server_header=False, proxy_headers=True, forwarded_allow_ips="127.0.0.1")
         return 0
     return 2
 

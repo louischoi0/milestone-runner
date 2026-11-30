@@ -8,7 +8,7 @@
   </div>
   <div class="card-title">{{ m.title }}</div>
   {% if m.stages_planned %}
-  <div class="bar"><i style="width: {{ (100 * m.stages_landed / m.stages_planned)|round|int if m.stages_planned else 0 }}%"></i></div>
+  <progress class="bar" value="{{ m.stages_landed }}" max="{{ m.stages_planned }}"></progress>
   {% endif %}
   <div class="badges">
     {% if m.eff_status in ('open','paused','written','branch-only') and m.open_items %}<span class="badge wait">{{ m.open_items }} open item{{ 's' if m.open_items != 1 }}</span>{% endif %}
