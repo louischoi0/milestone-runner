@@ -165,6 +165,8 @@ class Scheduler:
         log.info("queue item %s %s: %s", item["id"], state, outcome)
 
     async def tick(self) -> None:
+        if self.ex.closing:
+            return                          # the service is stopping: leave the items as they are
         async with self._lock:
             items = await asyncio.to_thread(self.store.queue_items, ("running", "queued"))
             running = next((i for i in items if i["state"] == "running"), None)
@@ -223,6 +225,11 @@ class Scheduler:
             return
         if run.state in ACTIVE_STATES:
             return                          # working, or waiting for the operator: the flow waits
+        if run.state == "lost":
+            # The runner stopped under it (a restart): resume its session.
+            await asyncio.to_thread(self.store.queue_update, item["id"], state="queued", resume_of=run.id,
+                                    outcome=f"run {run.id} lost: {run.outcome}; it resumes")
+            return
         if run.state == "stopped":
             await self._finish(item, "stopped", f"run {run.id} stopped by the operator before its end marker",
                                pause=True)

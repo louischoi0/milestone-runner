@@ -118,7 +118,7 @@ def main(argv=None) -> int:
         from .scheduler import Scheduler
         app = create_app(cfg, store, Syncer(cfg, store, mirror), executor=ex, scheduler=Scheduler(store, ex))
         uvicorn.run(app, host=cfg.web_host, port=cfg.web_port, log_level="info",
-                    server_header=False, proxy_headers=True, forwarded_allow_ips="127.0.0.1")
+                    server_header=False, proxy_headers=True, timeout_graceful_shutdown=3, forwarded_allow_ips="127.0.0.1")
         return 0
     return 2
 

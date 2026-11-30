@@ -479,7 +479,33 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
         except StoreError:
             snap = None
         return page(request, "run.html", {"snap": snap, "r": r, "live": lv is not None and lv.state in ACTIVE_STATES,
-                                          "approvals": store.approvals(run_id)})
+                                          "approvals": store.approvals(run_id),
+                                          "failure": run_failure(r, lv)})
+
+    def run_failure(r: dict, lv) -> Optional[dict]:
+        """Why a run ended badly: its last `failure` event, or, for a run that
+        has none, what its outcome says."""
+        if r["state"] not in ("failed", "lost"):
+            return None
+        evs = lv.events if lv is not None else []
+        if not evs:
+            try:
+                evs = [json.loads(b) for b in store.events(r["id"])]
+            except (StoreError, ValueError):
+                evs = []
+        fail = next((e for e in reversed(evs) if e.get("kind") == "failure"), None)
+        tail = [e for e in evs if e.get("kind") not in ("state", "system", "thinking")][-8:]
+        if fail is None:
+            if r["state"] == "lost":
+                fail = {"cause": "runner restart", "detail": r["outcome"] or "", "stderr": []}
+            else:
+                from ..executor import explain_failure
+                cause, detail, code = explain_failure(RuntimeError(r["outcome"] or ""))
+                fail = {"cause": cause, "detail": detail, "error": r["outcome"], "exit_code": code, "stderr": []}
+        return {**fail, "last_events": [
+            {"ts": e.get("ts"), "kind": e.get("kind"),
+             "text": str(e.get("text") or e.get("name") or e.get("subtype") or e.get("detail") or "")[:300]}
+            for e in tail if e is not fail]}
 
     @app.get("/runs/{run_id}/stream")
     async def run_stream(request: Request, run_id: int, after: int = -1):
@@ -695,6 +721,12 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
                 pass
             if scheduler is not None and start_sync:
                 scheduler.start()
+
+        @app.on_event("shutdown")
+        async def _stop_runs():
+            if scheduler is not None and scheduler.task is not None:
+                scheduler.task.cancel()
+            await executor.shutdown()
 
     if syncer is not None and start_sync:
         @app.on_event("startup")

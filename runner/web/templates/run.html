@@ -21,6 +21,27 @@
 
 <div id="lasterror" class="banner err" hidden></div>
 
+<section class="panel failure" id="failure" {{ '' if failure else 'hidden' }}>
+  <h2>Why it ended</h2>
+  <p><b id="failure-cause">{{ failure.cause if failure else '' }}</b></p>
+  <p id="failure-detail">{{ failure.detail if failure else '' }}</p>
+  <dl class="facts">
+    <div><dt>ended</dt><dd>{{ r.ended_at.strftime('%Y-%m-%d %H:%M:%S') ~ ' UTC' if r.ended_at else '—' }}</dd></div>
+    <div><dt>exit code</dt><dd id="failure-code">{{ failure.exit_code if failure and failure.exit_code is not none else '—' }}</dd></div>
+    <div><dt>error</dt><dd><code id="failure-error">{{ (failure.error or '—') if failure else '' }}</code></dd></div>
+  </dl>
+  {% if failure and failure.note %}<p class="banner">{{ failure.note }}</p>{% endif %}
+  <h3>claude CLI stderr (last lines)</h3>
+  <pre id="failure-stderr" class="body">{{ (failure.stderr|join('\n')) if failure and failure.stderr else '(nothing captured)' }}</pre>
+  {% if failure and failure.last_events %}
+  <h3>Last events before the end</h3>
+  <ul class="list compact">
+    {% for e in failure.last_events %}<li><span class="muted">{{ e.ts }}</span> <span class="badge">{{ e.kind }}</span> {{ e.text }}</li>{% endfor %}
+  </ul>
+  {% endif %}
+  {% if r.session_id %}<p class="muted">The session is saved: <b>Resume</b> below continues it where it stopped.</p>{% endif %}
+</section>
+
 <section class="panel" id="stages-live" hidden>
   <h2>Stages in this run</h2>
   <ol class="list compact stage-marks"></ol>

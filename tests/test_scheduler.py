@@ -35,6 +35,7 @@ class FakeExecutor:
     stopped: list = field(default_factory=list)
     models: list = field(default_factory=list)
     n: int = 0
+    closing: object = None
 
     def active_for(self, mkey):
         return next((r for r in self.runs.values() if r.mkey == mkey and r.state in
@@ -111,5 +112,32 @@ def test_one_flow_in_order_pause_on_failure_and_wait_for_go_ahead():
         await sc.remove(q[0]["id"])
         assert all(i["mkey"] != "QB" for i in sc.status()["queued"])
         del c
+
+    asyncio.run(flow())
+
+
+def test_a_run_lost_to_a_restart_is_resumed_not_failed():
+    st = Store("127.0.0.1", int(PORT))
+    st.ensure_schema()
+    for i in st.queue_items(("queued", "running")):
+        st.queue_update(i["id"], state="removed")
+    st.scheduler_set(False, __import__("datetime").datetime.now(__import__("datetime").timezone.utc))
+    st.write_snapshot(Snapshot("d" * 40, [ms("QD")], [], []))
+    ex = FakeExecutor()
+    sc = Scheduler(st, ex)
+
+    async def flow():
+        a = await sc.enqueue(mkey="QD", mid="QD", scope="ALL", auto_gate=True, note="")
+        await sc.tick()
+        r = ex.runs[max(ex.runs)]
+        ex.closing = True                       # the service is stopping
+        r.state = "failed"
+        await sc.tick()                         # nothing is decided while it stops
+        assert st.queue_item(a["id"])["state"] == "running"
+        ex.closing = None
+        r.state, r.outcome = "lost", "the runner service stopped"
+        await sc.tick()
+        it = st.queue_item(a["id"])
+        assert it["state"] == "queued" and it["resume_of"] == r.id and not st.scheduler_paused()
 
     asyncio.run(flow())

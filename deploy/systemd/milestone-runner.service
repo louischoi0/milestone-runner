@@ -22,7 +22,9 @@ RestartSec=5
 # trees under ~/bench-runs, so the home directory is not read-only here.
 # Stopping or restarting this unit ends the active session (resumable).
 NoNewPrivileges=yes
-KillMode=control-group
+# mixed: SIGTERM reaches the runner only, so it records its active runs as
+# lost (resumable) before their claude CLIs are stopped with it.
+KillMode=mixed
 TimeoutStopSec=20
 
 [Install]

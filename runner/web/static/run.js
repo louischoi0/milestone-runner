@@ -144,6 +144,19 @@
         if (ev.is_error) { issue('turn', ev.subtype); lastError(ev.subtype); }
         if (ev.denials) issue('denied', ev.denials + ' tool call(s) denied this turn');
         break;
+      case 'failure':
+        (function () {
+          var f = document.getElementById('failure');
+          if (!f) return;
+          f.hidden = false;
+          document.getElementById('failure-cause').textContent = ev.cause || '';
+          document.getElementById('failure-detail').textContent = ev.detail || '';
+          document.getElementById('failure-code').textContent = ev.exit_code == null ? '—' : ev.exit_code;
+          document.getElementById('failure-error').textContent = ev.error || '—';
+          document.getElementById('failure-stderr').textContent = (ev.stderr && ev.stderr.length) ? ev.stderr.join('\n') : '(nothing captured)';
+        })();
+        issue('failure', (ev.cause || '') + ': ' + (ev.detail || ''));
+        li = el('li', 'ev error'); li.appendChild(time(ev)); li.appendChild(el('pre', 'body', (ev.cause || '') + '\n' + (ev.detail || ''))); break;
       case 'error':
         issue('error', ev.text); lastError(ev.text);
         li = el('li', 'ev error'); li.appendChild(time(ev)); li.appendChild(el('pre', 'body', ev.text)); break;

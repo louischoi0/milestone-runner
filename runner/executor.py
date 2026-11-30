@@ -21,6 +21,7 @@ import os
 import re
 import subprocess
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -31,6 +32,7 @@ from .store import Store, mask_secrets
 
 log = logging.getLogger("runner.executor")
 
+STDERR_KEEP = 60
 ACTIVE_STATES = ("starting", "running", "waiting", "interrupted", "idle")
 
 # Model per run: an alias the CLI resolves to the newest of that family, or a
@@ -100,6 +102,7 @@ class Run:
     commands: Optional[asyncio.Queue] = None
     task: Optional[asyncio.Task] = None
     last_error: Optional[str] = None
+    stderr_tail: deque = field(default_factory=lambda: deque(maxlen=STDERR_KEEP))
 
     def summary(self) -> dict:
         return {
@@ -192,6 +195,7 @@ class Executor:
         self._ids_ready = False
         self._next_event = 1
         self._next_approval = 1
+        self.closing: Optional[datetime] = None     # set when the service is stopping
 
     # -- ids, bookkeeping ----------------------------------------------------
 
@@ -211,6 +215,31 @@ class Executor:
                                       outcome="the runner restarted while this run was active; resume it")
                 n += 1
         return n
+
+    def _restart_outcome(self) -> str:
+        at = self.closing.strftime("%H:%M:%S") if self.closing else "?"
+        return (f"the runner service stopped at {at} UTC while this run was active (a restart or deploy); "
+                "the session is saved: resume it")
+
+    async def shutdown(self, wait_s: float = 5.0) -> None:
+        """The service is stopping: the active runs end as `lost`, with the
+        reason, and their sessions stay resumable. A queued item that was
+        running is resumed by the scheduler after the restart."""
+        self.closing = datetime.now(timezone.utc)
+        tasks = []
+        for run in self.active_runs():
+            await self._failure(run, cause="runner restart", detail=self._restart_outcome())
+            if run.task and not run.task.done():
+                run.task.cancel()
+                tasks.append(run.task)
+        if tasks:
+            await asyncio.wait(tasks, timeout=wait_s)
+
+    async def _failure(self, run: Run, *, cause: str, detail: str, error: Optional[str] = None,
+                       exit_code: Optional[int] = None) -> None:
+        """One event that says why a run ended badly, for the run page."""
+        await self._emit(run, "failure", cause=cause, detail=detail, error=error, exit_code=exit_code,
+                         stderr=list(run.stderr_tail)[-30:])
 
     def active_runs(self) -> list[Run]:
         return [r for r in self.runs.values() if r.state in ACTIVE_STATES]
@@ -401,8 +430,12 @@ class Executor:
             max_budget_usd=self.limits.max_budget_usd,
             cli_path=self.cli_path,
             env=env,
-            stderr=lambda line: log.debug("claude[%s]: %s", run.id, line),
+            stderr=lambda line: self._stderr(run, line),
         )
+
+    def _stderr(self, run: Run, line: str) -> None:
+        run.stderr_tail.append(mask_secrets(line.rstrip())[:500])
+        log.debug("claude[%s]: %s", run.id, line)
 
     _END = re.compile(r"\b(MILESTONE|STAGE)\s+([A-Z]{2}(?:-S[0-9a-z]+(?:-[a-z0-9]+)?)?)\s+(started|closed|landed|stopped)(?::\s*(.*))?")
 
@@ -580,18 +613,56 @@ class Executor:
                             outcome=run.outcome or "stopped by the operator")
         except asyncio.CancelledError:
             await self._set(run, state="lost", ended_at=datetime.now(timezone.utc),
-                            outcome="the runner shut down during the run; resume it")
+                            outcome=self._restart_outcome() if self.closing
+                            else "the runner shut down during the run; resume it")
             raise
         except Exception as e:
+            run.last_error = f"{type(e).__name__}: {e}"
+            if self.closing:
+                # The CLI died with the service (SIGTERM on stop): not the run's fault.
+                log.warning("run %s ended by the service stop: %s", run.id, run.last_error)
+                await self._set(run, state="lost", ended_at=datetime.now(timezone.utc),
+                                outcome=self._restart_outcome())
+                return
             log.exception("run %s failed", run.id)
             run.errors += 1
-            run.last_error = f"{type(e).__name__}: {e}"
+            cause, detail, code = explain_failure(e)
             await self._emit(run, "error", text=run.last_error)
-            await self._set(run, state="failed", ended_at=datetime.now(timezone.utc), outcome=run.last_error)
+            await self._failure(run, cause=cause, detail=detail, error=run.last_error, exit_code=code)
+            await self._set(run, state="failed", ended_at=datetime.now(timezone.utc), outcome=f"{cause}: {detail}")
         finally:
             await self._record(run, "session-end", note=f"run {run.state}: {run.outcome or ''}"[:250])
             for q in list(run.subscribers):
                 q.put_nowait(None)
+
+
+_SIGNALS = {143: ("SIGTERM", "something outside the run stopped the claude CLI: a service stop or restart, "
+                             "systemd, or a kill"),
+            137: ("SIGKILL", "the claude CLI was killed hard: out of memory, a stop timeout, or kill -9"),
+            130: ("SIGINT", "the claude CLI got an interrupt signal (Ctrl+C)"),
+            129: ("SIGHUP", "the claude CLI's terminal or parent went away")}
+
+
+def explain_failure(e: BaseException) -> tuple[str, str, Optional[int]]:
+    """(cause, detail, exit code) for a failed run, in words for the page."""
+    text = str(e)
+    code = getattr(e, "exit_code", None)
+    if code is None:
+        m = re.search(r"exit code:?\s*(-?\d+)", text)
+        code = int(m.group(1)) if m else None
+    if code is not None and code in _SIGNALS:
+        sig, why = _SIGNALS[code]
+        return f"claude CLI ended by {sig} (exit {code})", why, code
+    if code is not None and code < 0:
+        return f"claude CLI ended by signal {-code}", "the process was killed by a signal", code
+    if code is not None:
+        return f"claude CLI exited with code {code}", "see the CLI's stderr below", code
+    name = type(e).__name__
+    if "CLINotFound" in name:
+        return "claude CLI not found", text, None
+    if "JSONDecode" in name:
+        return "unreadable output from the claude CLI", text, None
+    return f"runner error ({name})", text, None
 
 
 def default_cli_path() -> Optional[str]:

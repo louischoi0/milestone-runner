@@ -192,3 +192,33 @@ def test_board_lists_jobs_that_left_the_queue():
     assert "AA" in done and "BB" not in done
     assert "BB" in pend and "Queue again" in pend and "DD" not in sec
     assert "CC" in rem
+
+
+def test_run_page_says_why_a_run_failed():
+    import dataclasses
+    import json as _json
+    from datetime import datetime, timezone
+    from runner import config as config_mod
+    from runner.web.app import create_app
+
+    t = datetime(2026, 11, 30, 2, 41, tzinfo=timezone.utc)
+    row = {"id": 7, "mkey": "EK", "sid": "ALL", "branch": "wf-ek", "worktree": "/w", "prompt": "p",
+           "session_id": "s-1", "resumed_from": None, "started_at": t, "ended_at": t, "state": "failed",
+           "outcome": "ProcessError: Command failed with exit code 143 (exit code: 143)", "cost": None,
+           "turns": None, "errors": 1, "auto_gate": True, "model": None, "model_used": None}
+
+    class Store2(FakeStore):
+        def run(self, rid):
+            return dict(row) if rid == 7 else None
+
+        def events(self, rid, after=-1):
+            return [_json.dumps({"seq": 0, "ts": "t0", "kind": "tool", "name": "Bash"})]
+
+        def approvals(self, rid):
+            return []
+
+    cfg = dataclasses.replace(config_mod.load(), api_key=None, web_host="127.0.0.1")
+    html = TestClient(create_app(cfg, Store2(), None, start_sync=False)).get("/runs/7").text
+    sec = html.split('id="failure"')[1].split("</section>")[0]
+    assert "hidden" not in sec.split(">")[0]
+    assert "SIGTERM" in sec and "143" in sec and "Bash" in sec and "Resume" in sec
