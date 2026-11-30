@@ -25,6 +25,9 @@ class FakeStore:
     def ms_states(self):
         return {}
 
+    def queue_items(self, states=None):
+        return []
+
     def ms_sessions(self, open_only=True):
         return []
 
@@ -155,3 +158,37 @@ def test_browser_form_post_with_origin_null_is_judged_by_sec_fetch_site():
     assert r.status_code == 403 and "cross-site" in r.json()["error"]
     assert c.post("/api/sync", headers={**h, "sec-fetch-site": "same-site"}).status_code == 403
     assert c.post("/api/sync", headers={**h, "origin": "null"}).status_code == 403
+
+
+def test_board_lists_jobs_that_left_the_queue():
+    import dataclasses
+    from datetime import datetime, timedelta, timezone
+    from runner import config as config_mod
+    from runner.web.app import create_app
+
+    t0 = datetime(2026, 11, 29, tzinfo=timezone.utc)
+    item = lambda id, mkey, state, m, scope="ALL": {"id": id, "mkey": mkey, "scope": scope, "state": state,
+                                                    "added_at": t0, "ended_at": t0 + timedelta(minutes=m),
+                                                    "run_id": id, "outcome": f"o{id}", "model": None}
+    rows = [item(1, "AA", "done", 1), item(2, "BB", "failed", 2), item(3, "CC", "removed", 3),
+            item(4, "BB", "done", 1),            # older than BB's failure: not shown
+            item(5, "DD", "stopped", 5)]         # DD is queued again: not shown
+
+    class Sched:
+        def status(self):
+            return {"state": "waiting", "paused": True, "online": True, "last_tick": None, "current": None,
+                    "history": [], "queued": [{"mkey": "DD", "scope": "ALL", "auto_gate": False}],
+                    "waiting_on": None, "last_error": None}
+
+    class Store2(FakeStore):
+        def queue_items(self, states=None):
+            return [r for r in rows if states is None or r["state"] in states]
+
+    cfg = dataclasses.replace(config_mod.load(), api_key=None, web_host="127.0.0.1")
+    html = TestClient(create_app(cfg, Store2(), None, start_sync=False, scheduler=Sched())).get("/").text
+    sec = html.split('id="queue-left"')[1].split("</section>")[0]
+    assert html.index('id="scheduler"') < html.index('id="queue-left"') < html.index('class="summary"')
+    done, pend, rem = sec.split("<h3>")[1:]
+    assert "AA" in done and "BB" not in done
+    assert "BB" in pend and "Queue again" in pend and "DD" not in sec
+    assert "CC" in rem

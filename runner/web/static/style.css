@@ -204,3 +204,6 @@ button[disabled] { opacity: 0.5; cursor: not-allowed; }
 .timeline li.now::before { background: var(--warn-bg); border-color: var(--open); }
 
 .badge.model { background: var(--chip); color: var(--written); font-family: ui-monospace, Menlo, monospace; }
+.split.three { grid-template-columns: 1fr 1fr 1fr; }
+@media (max-width: 900px) { .split.three { grid-template-columns: 1fr; } }
+#queue-left li .small { font-size: 0.8rem; }
