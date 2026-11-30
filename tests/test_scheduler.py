@@ -34,6 +34,8 @@ class FakeExecutor:
     started: list = field(default_factory=list)
     stopped: list = field(default_factory=list)
     models: list = field(default_factory=list)
+    billings: list = field(default_factory=list)
+    api_ok: bool = False
     n: int = 0
     closing: object = None
 
@@ -41,8 +43,16 @@ class FakeExecutor:
         return next((r for r in self.runs.values() if r.mkey == mkey and r.state in
                      ("starting", "running", "waiting", "interrupted", "idle")), None)
 
-    async def start(self, *, mkey, mid, sid, order_path, note="", resume_of=None, auto_gate=False, model=None):
+    def check_billing(self, billing):
+        mode = billing or "subscription"
+        if mode not in ("subscription", "api") or (mode == "api" and not self.api_ok):
+            raise ValueError("billing not available")
+        return mode
+
+    async def start(self, *, mkey, mid, sid, order_path, note="", resume_of=None, auto_gate=False, model=None,
+                    billing=None):
         self.n += 1
+        self.billings.append(billing)
         r = FakeRun(10_000 + self.n, mkey, sid, auto_gate)
         self.runs[r.id] = r
         self.models.append(model)
@@ -76,8 +86,16 @@ def test_one_flow_in_order_pause_on_failure_and_wait_for_go_ahead():
         await sc.enqueue(mkey="QB", mid="QB", scope="ALL", auto_gate=False, note="")
         with pytest.raises(ValueError):
             await sc.enqueue(mkey="QA", mid="QA", scope="ALL", auto_gate=False, note="")
+        with pytest.raises(ValueError):                  # api billing without a server key
+            await sc.edit(a["id"], {"billing": "api"})
+        ex.api_ok = True
+        edited = await sc.edit(a["id"], {"billing": "api", "model": "sonnet", "note": "go", "auto_gate": False})
+        assert (edited["billing"], edited["model"], edited["note"], bool(edited["auto_gate"])) == ("api", "sonnet", "go", False)
+        await sc.edit(a["id"], {"model": "opus", "auto_gate": True})
         await sc.tick()
-        assert ex.started == [("QA", "ALL", True, None)] and ex.models == ["opus"]
+        assert ex.started == [("QA", "ALL", True, None)] and ex.models == ["opus"] and ex.billings == ["api"]
+        with pytest.raises(ValueError):                  # a running item is not editable
+            await sc.edit(a["id"], {"note": "late"})
         await sc.tick()                                  # QA still working: nothing new
         assert len(ex.started) == 1
         ra = next(iter(ex.runs.values()))

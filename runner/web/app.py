@@ -338,6 +338,7 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
             "runs": runs, "active": active, "next_stage": nxt, "can_run": executor is not None,
             "state": state, "overview": order_overview(snap["commit"], m["order_path"]),
             "queued": queued, "can_queue": scheduler is not None,
+            "api_billing": bool(executor and executor.apikey and executor.apikey.status()["available"]),
         })
 
     # -- W4 issues ---------------------------------------------------------
@@ -386,7 +387,7 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
     @app.post("/m/{key}/run")
     async def go_ahead(request: Request, key: str, sid: str = Form(..., max_length=32),
                        note: str = Form("", max_length=4000), auto_gate: str = Form("off"),
-                       model: str = Form("", max_length=64)):
+                       model: str = Form("", max_length=64), billing: str = Form("subscription", max_length=16)):
         ex = need_executor()
         snap = snapshot()
         m = await asyncio.to_thread(store.milestone, snap["id"], key)
@@ -397,7 +398,7 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
             raise HTTPException(400, f"{sid} is not a stage of {key}")
         try:
             run = await ex.start(mkey=key, mid=m["mid"], sid=sid, order_path=m["order_path"], note=note,
-                                 auto_gate=auto_gate == "on", model=model)
+                                 auto_gate=auto_gate == "on", model=model, billing=billing)
         except ValueError as e:
             raise HTTPException(400, str(e))
         except RuntimeError as e:
@@ -411,7 +412,8 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
 
     @app.post("/m/{key}/queue")
     async def into_queue(key: str, sid: str = Form(..., max_length=32), note: str = Form("", max_length=4000),
-                         auto_gate: str = Form("off"), model: str = Form("", max_length=64)):
+                         auto_gate: str = Form("off"), model: str = Form("", max_length=64),
+                         billing: str = Form("subscription", max_length=16)):
         sc = need_scheduler()
         snap = snapshot()
         m = await asyncio.to_thread(store.milestone, snap["id"], key)
@@ -426,9 +428,9 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
             raise HTTPException(400, str(e))
         try:
             await sc.enqueue(mkey=key, mid=m["mid"], scope=sid, auto_gate=auto_gate == "on", note=note,
-                             model=model)
+                             model=model, billing=billing)
         except ValueError as e:
-            raise HTTPException(409, str(e))
+            raise HTTPException(409 if "already" in str(e) else 400, str(e))
         return RedirectResponse("/queue", status_code=303)
 
     @app.get("/queue", response_class=HTMLResponse)
@@ -443,7 +445,8 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
         if snap:
             titles = {m["key"]: m["title"] for m in store.milestones(snap["id"])}
         cur_run = executor.runs.get(st["current"]["run_id"]) if st["current"] and executor else None
-        return page(request, "queue.html", {"snap": snap, "s": st, "titles": titles, "cur_run": cur_run})
+        return page(request, "queue.html", {"snap": snap, "s": st, "titles": titles, "cur_run": cur_run,
+                                             "api_billing": bool(executor and executor.apikey and executor.apikey.status()["available"])})
 
     @app.get("/api/queue")
     def api_queue():
@@ -482,6 +485,17 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
     async def api_scheduler(body: dict = Body(...)):
         await need_scheduler().set_paused(bool(body.get("paused")))
         return {"ok": True}
+
+    @app.post("/api/queue/{qid}/edit")
+    async def api_queue_edit(qid: int, body: dict = Body(...)):
+        """Change a queued item's model, billing, note or auto gate in place."""
+        try:
+            item = await need_scheduler().edit(qid, {k: v for k, v in body.items() if k in Scheduler.EDITABLE})
+        except KeyError as e:
+            raise HTTPException(404, str(e))
+        except ValueError as e:
+            raise HTTPException(409 if "only a queued" in str(e) else 400, str(e))
+        return {"ok": True, "item": {k: (v.isoformat() if hasattr(v, "isoformat") else v) for k, v in item.items()}}
 
     @app.get("/runs", response_class=HTMLResponse)
     def runs_page(request: Request, m: Optional[str] = None):
@@ -622,7 +636,8 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
             run = await ex.start(mkey=r["mkey"], mid=(m or {}).get("mid", r["mkey"].split(".")[0]), sid=r["sid"],
                                  order_path=(m or {}).get("order_path") or "", note=str(body.get("text", "")),
                                  resume_of=r, auto_gate=bool(body.get("auto_gate", r.get("auto_gate"))),
-                                 model=body.get("model") if "model" in body else r.get("model"))
+                                 model=body.get("model") if "model" in body else r.get("model"),
+                                 billing=body.get("billing"))
         except ValueError as e:
             raise HTTPException(400, str(e))
         except RuntimeError as e:
@@ -710,6 +725,17 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
             raise HTTPException(429, f"one sync per {SYNC_COOLDOWN_S} s")
         last_forced[0] = now
         return syncer.run_once(force=force)
+
+    @app.post("/api/sync/new")
+    def api_sync_new():
+        """Header icon: look for newly registered milestones and add them. Add-only."""
+        if syncer is None:
+            raise HTTPException(409, "no syncer in this process")
+        now = time.monotonic()
+        if now - last_forced[0] < SYNC_COOLDOWN_S:
+            raise HTTPException(429, f"one sync per {SYNC_COOLDOWN_S} s")
+        last_forced[0] = now
+        return syncer.add_new()
 
     # -- SSE: board updates ------------------------------------------------
 

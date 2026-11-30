@@ -62,12 +62,22 @@ p { margin: 0 0 var(--s3); }
   background: color-mix(in srgb, var(--panel) 82%, transparent);
   backdrop-filter: saturate(180%) blur(10px); -webkit-backdrop-filter: saturate(180%) blur(10px);
   border-bottom: 1px solid var(--line); }
-.brand { font-weight: 650; letter-spacing: -0.01em; color: var(--ink); }
+.brand { display: inline-flex; align-items: center; gap: var(--s2); font-weight: 650; letter-spacing: -0.01em; color: var(--ink); }
 .brand:hover { text-decoration: none; }
 .top nav { display: flex; align-items: center; gap: 2px; margin-left: auto; }
 .top nav a { padding: 6px var(--s3); border-radius: var(--r2); color: var(--muted); font-weight: 500; transition: background var(--ease), color var(--ease); }
 .top nav a:hover { background: var(--sunken); color: var(--ink); text-decoration: none; }
 .top nav a.on { background: var(--sunken); color: var(--ink); }
+.sync-commit { margin-left: var(--s3); color: var(--muted); }
+.sync-commit:hover { color: var(--ink); text-decoration: none; }
+.sync-btn { width: 30px; height: 30px; padding: 0; display: inline-flex; align-items: center; justify-content: center;
+  border: 0; background: none; color: var(--muted); box-shadow: none; margin-left: var(--s2); }
+.sync-btn:hover { background: var(--sunken); color: var(--ink); }
+.sync-btn.busy svg { animation: sync-spin 0.9s linear infinite; }
+.sync-msg { margin-left: var(--s2); font-size: 0.84rem; color: var(--muted); }
+.sync-msg.err { color: var(--err); }
+@keyframes sync-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .sync-btn.busy svg { animation: none; opacity: 0.5; } }
 .logout { margin: 0 0 0 var(--s2); }
 .logout button { height: 30px; padding: 0 var(--s3); border: 0; background: none; color: var(--muted); box-shadow: none; }
 .logout button:hover { background: var(--sunken); color: var(--ink); }

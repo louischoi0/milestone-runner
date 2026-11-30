@@ -4,16 +4,20 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{% block title %}Milestone runner{% endblock %}</title>
+<link rel="icon" type="image/svg+xml" href="/static/logo.svg">
 <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
 <header class="top">
-  <a class="brand" href="/">Milestone runner</a>
+  <a class="brand" href="/"><img src="/static/logo.svg" alt="" width="24" height="24">Milestone runner</a>
   <nav>
     <a href="/" class="{{ 'on' if request.url.path == '/' }}">Board</a>
     <a href="/issues" class="{{ 'on' if request.url.path.startswith('/issues') }}">Issues</a>
     <a href="/queue" class="{{ 'on' if request.url.path.startswith('/queue') }}">Queue</a>
     <a href="/runs" class="{{ 'on' if request.url.path.startswith('/runs') }}">Runs</a>
+    {% set head = (sync.last_commit if sync and sync.last_commit else (snap.commit if snap else None)) %}
+    {% if head %}<a id="sync-commit" class="sync-commit" href="{{ github }}/commit/{{ head }}" title="Last synced commit on origin/{{ branch }}"><code>{{ head|short }}</code></a>{% endif %}
+    {% if sync is not none %}<button type="button" id="sync-btn" class="sync-btn" title="Check origin/{{ branch }} for newly registered milestones (add only)" aria-label="Check for new milestones"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 0 0-14.9-3M4 5v4h4"/><path d="M4 13a8 8 0 0 0 14.9 3M20 19v-4h-4"/></svg></button><span id="sync-msg" class="sync-msg" role="status" aria-live="polite"></span>{% endif %}
     <form method="post" action="/logout" class="logout"><button type="submit">Sign out</button></form>
   </nav>
 </header>
@@ -32,5 +36,6 @@
   <span>store: kdbs v3.5.2</span>
 </footer>
 {% if snap %}<script src="/static/app.js" defer></script>{% endif %}
+{% if sync is not none %}<script src="/static/sync.js" defer></script>{% endif %}
 </body>
 </html>

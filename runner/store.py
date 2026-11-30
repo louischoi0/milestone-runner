@@ -85,6 +85,7 @@ ADDED_COLUMNS = [
     ("run", "model", "varchar(16) NULL"),         # the model asked for; NULL = the CLI's default
     ("run", "model_used", "varchar(16) NULL"),    # the model the session reported at its start
     ("queue_item", "model", "varchar(16) NULL"),
+    ("queue_item", "billing", "varchar(16) NULL"),   # subscription | api; NULL = subscription
 ]
 SNAPSHOT_TABLES = ("milestone", "stage", "item", "issue", "text_chunk")
 
@@ -406,6 +407,67 @@ class Store:
                       *[p_int(c, I32) for c in counts], p_int(duration_ms)])
         return snap
 
+    def add_milestones(self, snap: int, new: list, gaps_of_open_q: bool = True) -> dict:
+        """Appends milestones (with their stages, items and open-question issues)
+        to snapshot `snap` in place. Nothing already in the snapshot is read
+        back, changed or deleted; a key already present is skipped."""
+        lo, hi = self.snap_range(snap)
+        have = {m["key"] for m in self.milestones(snap)}
+        new = [m for m in new if m.key not in have]
+        if not new:
+            return {"milestones": 0, "stages": 0, "items": 0}
+        top: dict[str, int] = {}
+
+        def nid(table: str) -> int:
+            if table not in top:
+                rows = self.query(f"SELECT max(id) AS m FROM {table} WHERE id BETWEEN ? AND ?",
+                                  [p_int(lo), p_int(hi)])
+                v = rows[0].get("m") if rows else None
+                top[table] = int(v) if v not in (None, "NULL") else lo
+            top[table] += 1
+            if top[table] > hi:
+                raise StoreError("snapshot exceeds its key range")
+            return top[table]
+
+        I32 = kwp.T_INT32
+        for m in new:
+            self.execute(
+                "INSERT INTO milestone (id, key, mid, ordinal, reg_line, status, header_status, eff_status, "
+                "status_conflict, last, written, opened, closed, landed, tag, title, order_path, header_line, "
+                "stages_planned, stages_landed, open_items, items, problems) VALUES "
+                "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [p_int(nid("milestone")), p_text(m.key), p_text(m.mid), p_int(m.ordinal, I32), p_int(m.line, I32),
+                 p_text(m.status), p_text(m.header_status), p_text(m.effective_status),
+                 p_bool(m.status_conflict), p_text(m.last), p_text(m.written), p_text(m.opened),
+                 p_text(m.closed), p_text(m.landed), p_text(m.tag), p_text(fit(m.title)),
+                 p_text(m.order_path), p_int(m.header_line, I32), p_int(m.stages_planned, I32),
+                 p_int(m.stages_landed, I32), p_int(m.open_items, I32), p_int(len(m.items), I32),
+                 p_int(len(m.problems), I32)])
+            for k, st in enumerate(m.stages):
+                self.execute(
+                    "INSERT INTO stage (id, mkey, ordinal, sid, title, line, planned, landed, landed_commit, "
+                    "log_line) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    [p_int(nid("stage")), p_text(m.key), p_int(k + 1, I32), p_text(st.sid), p_text(fit(st.title)),
+                     p_int(st.line, I32), p_bool(st.planned), p_bool(st.landed), p_text(st.landed_commit),
+                     (kwp.T_INT32, 0, None) if st.log_line is None else p_int(st.log_line, I32)])
+            for i in m.items:
+                self.execute(
+                    "INSERT INTO item (id, mkey, iid, kind, text, line, state, mark) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    [p_int(nid("item")), p_text(m.key), p_text(i.iid), p_text(i.kind), p_text(fit(i.text)),
+                     p_int(i.line, I32), p_text(i.state), p_text(fit(i.mark))])
+                if gaps_of_open_q and i.kind == "Q" and i.state == "open" and \
+                        m.effective_status in ("open", "paused", "written", "branch-only"):
+                    self.execute(
+                        "INSERT INTO issue (id, type, title, path, line, mkey, section, detail) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                        [p_int(nid("issue")), p_text("item"), p_text(fit(f"{i.iid}: {i.text}")),
+                         p_text(m.order_path or ""), p_int(i.line, I32), p_text(m.key), p_text(""),
+                         p_text(i.state)])
+        n_st, n_it = sum(len(m.stages) for m in new), sum(len(m.items) for m in new)
+        self.execute("UPDATE parse_run SET milestones = milestones + ?, stages = stages + ?, items = items + ? "
+                     "WHERE id = ?", [p_int(len(new), I32), p_int(n_st, I32), p_int(n_it, I32), p_int(snap)])
+        return {"milestones": len(new), "stages": n_st, "items": n_it}
+
     def _insert_batch(self, table: str, cols: str, placeholder: str, batch: list[list]) -> None:
         sql = f"INSERT INTO {table} ({cols}) VALUES " + ", ".join([placeholder] * len(batch))
         self.execute(sql, [v for row in batch for v in row])
@@ -548,7 +610,8 @@ class Store:
 
     def queue_update(self, qid: int, **f) -> None:
         nul = lambda v: (kwp.T_INT64, 0, None) if v is None else p_int(v)
-        enc = {"model": p_text, "state": p_text, "position": p_int, "run_id": nul, "resume_of": nul, "started_at": p_ts,
+        enc = {"model": p_text, "billing": p_text, "note": lambda v: p_text(fit(v or "", 3000)), "auto_gate": p_bool,
+               "state": p_text, "position": p_int, "run_id": nul, "resume_of": nul, "started_at": p_ts,
                "ended_at": p_ts, "outcome": lambda v: p_text(None if v is None else fit(v, 700))}
         cols = [k for k in f if k in enc]
         if cols:

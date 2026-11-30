@@ -164,15 +164,21 @@
     </label>
     <label>Model
       <select name="model">
-        <option value="">Default — {{ default_model }}</option>
-        {% for alias, label in model_aliases.items() %}<option value="{{ alias }}">{{ label }} — {{ alias }}</option>{% endfor %}
+        <option value="">Claude Opus 5.5 (fallback)</option>
+        {% for alias, label in model_aliases.items() %}<option value="{{ alias }}" {{ 'selected' if alias == 'fable' }}>{{ label }} — {{ alias }}</option>{% endfor %}
+      </select>
+    </label>
+    <label>Billing
+      <select name="billing">
+        <option value="subscription" selected>Subscription usage (plan limit)</option>
+        <option value="api" {{ '' if api_billing else 'disabled' }}>API key (per-token credits){{ '' if api_billing else ' — no server key' }}</option>
       </select>
     </label>
     <label>Note to the session <span class="muted">(optional)</span>
       <textarea name="note" rows="3" maxlength="4000" placeholder="Anything to add to the fixed prompt"></textarea>
     </label>
     <label class="check" title="On: at an operator decision the session adopts CLA's proposal, records it, and runs to the end, including the merge into dev and the push of dev. Off: it stops and waits for you. Either way: no push to main, no force push, failed gates are fixed, host-level commands wait for you.">
-      <input type="checkbox" name="auto_gate" value="on"> Auto gate <span class="muted small">— adopt CLA's proposals, run to the end</span></label>
+      <input type="checkbox" name="auto_gate" value="on" checked> Auto gate <span class="muted small">— adopt CLA's proposals, run to the end</span></label>
     <div class="buttons">
       <button type="submit" class="primary" {{ 'disabled' if active }}>Go ahead</button>
       {% if can_queue %}<button type="submit" formaction="/m/{{ m.key }}/queue">Into queue</button>{% endif %}

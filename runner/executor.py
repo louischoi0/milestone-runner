@@ -1,7 +1,7 @@
 """⑤ Executor (R1): one Claude Code session per run, started from the web.
 
 A run is a ClaudeSDKClient streaming session in the milestone's worktree
-(`<ckdbs>/.claude/worktrees/wf-<id>`, branch `wf-<id>` cut from origin/dev,
+(`<ckdbs>/.claude/worktrees/wf-<id>`, branch `wf-<id>` cut from the newer of origin/dev and local dev,
 rule-dev-branch.md). The operator can interrupt it, send it a prompt at any
 time, answer the approvals the policy holds, and stop it. Every message is
 kept in memory for the live view and written to the kdbs `event` table.
@@ -37,20 +37,21 @@ RESUME_DEFAULT = ("Continue where you stopped: say in one line where you are (th
                   "what is left), then go on.")
 ACTIVE_STATES = ("starting", "running", "waiting", "interrupted", "idle")
 
-# Model per run: an alias the CLI resolves to the newest of that family, or a
-# full model id. Empty means the CLI's default (~/.claude/settings.json).
-MODEL_ALIASES = {"fable": "Claude Fable (newest)", "opus": "Claude Opus (newest)",
-                 "sonnet": "Claude Sonnet (newest)", "haiku": "Claude Haiku (newest)"}
-_MODEL_ID = re.compile(r"claude-[a-z0-9]+(?:-[a-z0-9]+){1,4}(?:\[1m\])?")
+# Model per run: only the Fable and Opus families, newest version. An alias is
+# resolved by the CLI to the newest of its family; the pinned ids are the
+# current newest ones. Anything else (including empty, i.e. the CLI's default
+# which may be another family) maps to FALLBACK_MODEL.
+MODEL_ALIASES = {"fable": "Claude Fable (newest)", "opus": "Claude Opus (newest)"}
+LATEST_MODEL_IDS = ("claude-fable-5-2", "claude-opus-5-5")
+FALLBACK_MODEL = "claude-opus-5-5"
 
 
-def check_model(model: Optional[str]) -> Optional[str]:
+def check_model(model: Optional[str]) -> str:
+    """Always returns an allowed model; never raises."""
     m = (model or "").strip()
-    if not m:
-        return None
-    if m in MODEL_ALIASES or _MODEL_ID.fullmatch(m):
-        return m
-    raise ValueError(f"unknown model {m!r}: one of {', '.join(MODEL_ALIASES)} or a full id like claude-opus-5-5")
+    return m if m in MODEL_ALIASES or m in LATEST_MODEL_IDS else FALLBACK_MODEL
+
+
 MAX_AUTO_CONTINUES = 40
 
 
@@ -93,6 +94,7 @@ class Run:
     turns: Optional[int] = None
     errors: int = 0
     auto_gate: bool = False
+    billing: str = "subscription"        # subscription | api (runner/billing.py)
     model: Optional[str] = None          # asked for; None = the CLI's default
     model_used: Optional[str] = None     # what the session reported at its start
     auto_continues: int = 0
@@ -111,7 +113,7 @@ class Run:
             "id": self.id, "mkey": self.mkey, "sid": self.sid, "branch": self.branch,
             "worktree": self.worktree, "session_id": self.session_id, "state": self.state,
             "outcome": self.outcome, "cost": self.cost, "turns": self.turns, "errors": self.errors,
-            "auto_gate": self.auto_gate, "auto_continues": self.auto_continues,
+            "auto_gate": self.auto_gate, "billing": self.billing, "auto_continues": self.auto_continues,
             "model": self.model, "model_used": self.model_used,
             "finished_marker": self.finished_marker,
             "started_at": self.started_at.isoformat(), "ended_at": self.ended_at and self.ended_at.isoformat(),
@@ -123,6 +125,11 @@ class Run:
 
 ALL_STAGES = "ALL"
 
+PUSH_FALLBACK_TXT = (
+    "Never block on a push: if pushing dev fails, is refused or is held for approval, merge the work branch "
+    "into the local dev, or leave the worktree and its branch in place, record that with msync, and "
+    "continue with the next work; the push is retried later.")
+
 
 AUTO_GATE_ON = (
     "AUTO GATE is ON for this run, by the operator's standing word for it. Where the order or the rules "
@@ -133,7 +140,7 @@ AUTO_GATE_ON = (
     "review, a red or unrun suite, or a measured regression is fixed and the gate re-run, never reported as "
     "a pass; one that cannot be fixed ends the run with the stop marker. At the milestone close, merging the "
     "work branch into dev with --no-ff and pushing dev (rule-dev-branch.md) is part of the run. Never push "
-    "main, never force push.")
+    "main, never force push. " + PUSH_FALLBACK_TXT)
 AUTO_GATE_OFF = (
     "AUTO GATE is OFF: stop and wait for the operator's word at every point the order or the rules reserve "
     "for it, and at the land step.")
@@ -151,7 +158,7 @@ def build_prompt(mid: str, sid: str, order_path: str, worktree: str, branch: str
     workflow-mode run (rule-workflow-mode.md: a run is scoped to one
     milestone)."""
     where = (f"This session already runs in the milestone's worktree `{worktree}` on branch `{branch}`, "
-             "cut from origin/dev (docs/rules/rule-dev-branch.md); do not create or enter another worktree.")
+             "cut from the newer of origin/dev and the local dev (docs/rules/rule-dev-branch.md); do not create or enter another worktree.")
     if sid == ALL_STAGES:
         lines = [
             f"Run workflow mode on milestone {mid}, work order `{order_path}`: the whole milestone, every "
@@ -164,8 +171,8 @@ def build_prompt(mid: str, sid: str, order_path: str, worktree: str, branch: str
             "unmarked operator item a stage depends on, a quiet-wrong decision), at a failed review, a red or "
             "unrun suite, or a measured regression.",
             "At the milestone close, stop and report at the land step: what the reviews found, what the "
-            "suites showed, the close measurement, what the merge resolved. Do not merge into dev or push dev "
-            "without the operator's word; never push main.",
+            "suites showed, the close measurement, what the merge resolved. Merge into dev and push dev; "
+            "never push main. " + PUSH_FALLBACK_TXT,
         ]
     else:
         lines = [
@@ -173,7 +180,7 @@ def build_prompt(mid: str, sid: str, order_path: str, worktree: str, branch: str
             where,
             "Follow CLAUDE.md's Session Workflow and docs/rules/rule-workflow-mode.md as written.",
             "Stop and report at the land step: what the review found, what the suite showed, what the merge "
-            "resolved. Do not merge into dev or push dev without the operator's word; never push main.",
+            "resolved. Merge into dev and push dev; never push main. " + PUSH_FALLBACK_TXT,
         ]
     lines.append(AUTO_GATE_ON.format(run=run_id) if auto_gate else AUTO_GATE_OFF)
     end = (f"`MILESTONE {mid} closed` when the close is done, or `MILESTONE {mid} stopped: <reason>`"
@@ -193,6 +200,7 @@ class Executor:
         self.limits = limits
         self.cli_path = cli_path
         self.runs: dict[int, Run] = {}
+        self.apikey = None      # ApiKey: the server-side key file; None = api billing unavailable
         self.ms = None          # MsState: work status and history, fed by every run
         self._ids_ready = False
         self._next_event = 1
@@ -259,6 +267,20 @@ class Executor:
         return subprocess.run(["git", *args], cwd=str(cwd or self.ckdbs), capture_output=True, text=True,
                               timeout=600)
 
+    def pick_base(self) -> str:
+        """The newer of origin/dev and the local dev: a descendant wins; when they
+        have diverged, the later committer date wins. Falls back to origin/dev."""
+        if self._git("rev-parse", "--verify", "-q", "refs/heads/dev").returncode != 0:
+            return "origin/dev"
+        if self._git("merge-base", "--is-ancestor", "origin/dev", "refs/heads/dev").returncode == 0:
+            return "dev"
+        if self._git("merge-base", "--is-ancestor", "refs/heads/dev", "origin/dev").returncode == 0:
+            return "origin/dev"
+        def ts(ref: str) -> int:
+            r = self._git("log", "-1", "--format=%ct", ref)
+            return int(r.stdout.strip() or 0) if r.returncode == 0 else 0
+        return "dev" if ts("refs/heads/dev") > ts("origin/dev") else "origin/dev"
+
     def prepare_worktree(self, mid: str) -> tuple[str, Path]:
         branch = f"wf-{mid.lower()}"
         wt = self.ckdbs / ".claude" / "worktrees" / branch
@@ -275,7 +297,7 @@ class Executor:
             self._git("fetch", "-q", "origin", f"{branch}:{branch}")
             p = self._git("worktree", "add", str(wt), branch)
         else:
-            p = self._git("worktree", "add", "-b", branch, str(wt), "origin/dev")
+            p = self._git("worktree", "add", "-b", branch, str(wt), self.pick_base())
         if p.returncode != 0:
             raise RuntimeError(f"git worktree add failed: {p.stderr.strip()}")
         return branch, wt
@@ -284,8 +306,9 @@ class Executor:
 
     async def start(self, *, mkey: str, mid: str, sid: str, order_path: str, note: str = "",
                     resume_of: Optional[dict] = None, auto_gate: bool = False,
-                    model: Optional[str] = None) -> Run:
+                    model: Optional[str] = None, billing: Optional[str] = None) -> Run:
         model = check_model(model)
+        billing = self.check_billing(billing)
         busy = self.active_for(mkey)
         if busy is not None:
             raise RuntimeError(f"run {busy.id} is already active on {mkey}; its worktree takes one session at a time")
@@ -298,7 +321,7 @@ class Executor:
             prompt += "\n" + (AUTO_GATE_ON.format(run=run_id) if auto_gate else AUTO_GATE_OFF)
         else:
             prompt = build_prompt(mid, sid, order_path, str(wt), branch, note, auto_gate, run_id)
-        run = Run(id=run_id, auto_gate=auto_gate, model=model, mkey=mkey, mid=mid, sid=sid, order_path=order_path,
+        run = Run(id=run_id, auto_gate=auto_gate, billing=billing, model=model, mkey=mkey, mid=mid, sid=sid, order_path=order_path,
                   branch=branch, worktree=str(wt), prompt=prompt, started_at=datetime.now(timezone.utc),
                   resumed_from=resume_of["id"] if resume_of else None,
                   resume_session=resume_of["session_id"] if resume_of else None)
@@ -421,7 +444,8 @@ class Executor:
 
     def _options(self, run: Run):
         from claude_agent_sdk import ClaudeAgentOptions
-        env = {"RUNNER_RUN_ID": str(run.id)}
+        env = {"RUNNER_RUN_ID": str(run.id), "GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never"}
+        env.update(self._credential_env(run))
         return ClaudeAgentOptions(
             cwd=run.worktree,
             permission_mode="default",
@@ -434,6 +458,27 @@ class Executor:
             env=env,
             stderr=lambda line: self._stderr(run, line),
         )
+
+    def check_billing(self, billing: Optional[str]) -> str:
+        """A valid billing mode, and for api, a usable server-side key now."""
+        from .billing import check_mode
+        mode = check_mode(billing)
+        if mode == "api":
+            st = self.apikey.status() if self.apikey else {"available": False, "problem": "no key file configured"}
+            if not st["available"]:
+                raise ValueError(f"api billing is not available: {st['problem']}")
+        return mode
+
+    def _credential_env(self, run: Run) -> dict:
+        from .billing import ApiKey
+        key = self.apikey or ApiKey(Path("/nonexistent"))
+        try:
+            return key.env(run.billing)
+        except ValueError as e:
+            # Never leave a queue stuck on a missing key: fall back to the plan's usage and say so.
+            log.warning("run %s: %s; using the subscription", run.id, e)
+            run.billing = "subscription"
+            return key.env("subscription")
 
     def _stderr(self, run: Run, line: str) -> None:
         run.stderr_tail.append(mask_secrets(line.rstrip())[:500])

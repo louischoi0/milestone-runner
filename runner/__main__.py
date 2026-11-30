@@ -116,6 +116,9 @@ def main(argv=None) -> int:
         ex = Executor(store, Path(os.environ.get("RUNNER_CKDBS_DIR", str(Path.home() / "workspaces" / "ckdbs"))),
                       limits_from_env(), cli_path=default_cli_path())
         from .scheduler import Scheduler
+        from .billing import ApiKey
+        ex.apikey = ApiKey(Path(os.environ.get("RUNNER_ANTHROPIC_KEY_FILE",
+                                               str(Path.home() / ".config" / "milestone-runner" / "anthropic.key"))))
         app = create_app(cfg, store, Syncer(cfg, store, mirror), executor=ex, scheduler=Scheduler(store, ex))
         uvicorn.run(app, host=cfg.web_host, port=cfg.web_port, log_level="info",
                     server_header=False, proxy_headers=True, timeout_graceful_shutdown=3, forwarded_allow_ips="127.0.0.1")

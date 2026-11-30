@@ -70,6 +70,39 @@ class Syncer:
                 log.exception("sync failed")
                 return {"changed": False, "error": st.last_error}
 
+    def add_new(self) -> dict:
+        """Fetch origin/<branch> and add the milestones the register lists that
+        the latest snapshot lacks. Add-only: no milestone, stage, item or status
+        already indexed is re-read, changed or removed, and no snapshot is made."""
+        with self._lock:
+            st = self.state
+            try:
+                sha = self.mirror.fetch()
+                st.fetches += 1
+                st.last_fetch_at = datetime.now(timezone.utc)
+                latest = self.store.latest()
+                if latest is None:
+                    st.last_error = None
+                    return {"added": [], "commit": sha, "note": "no snapshot yet; the regular sync makes the first"}
+                have = {m["key"] for m in self.store.milestones(latest["id"])}
+                t0 = time.monotonic()
+                snap = parse_all(sha, self.mirror.reader(sha))
+                new = [m for m in snap.milestones if m.key not in have]
+                added = []
+                if new:
+                    self.store.add_milestones(latest["id"], new)
+                    added = [m.key for m in new]
+                    self._seed()
+                    log.info("added %d new milestone(s) to snapshot %d: %s", len(added), latest["id"],
+                             ", ".join(added))
+                st.last_commit, st.last_error = sha, None
+                return {"added": added, "commit": sha, "snap": latest["id"],
+                        "parse_ms": int((time.monotonic() - t0) * 1000)}
+            except Exception as e:
+                st.last_error = f"{type(e).__name__}: {e}"
+                log.exception("add-only sync failed")
+                return {"added": [], "error": st.last_error}
+
     def _seed(self) -> None:
         """Work status lives in the store: a milestone gets its state from the
         md once, when it is first seen, and never again after."""

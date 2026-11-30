@@ -94,8 +94,8 @@
     <div class="resume-go">
       <label class="inline-field" for="resume-model">Model
         <select id="resume-model">
-          <option value="{{ r.model or '' }}" selected>Same as before — {{ r.model_used or r.model or ('default (' ~ default_model ~ ')') }}</option>
-          <option value="">Default — {{ default_model }}</option>
+          <option value="{{ r.model or '' }}" selected>Same as before — {{ r.model_used or r.model or 'claude-opus-5-5' }}</option>
+          <option value="">Claude Opus 5.5 (fallback)</option>
           {% for alias, label in model_aliases.items() %}<option value="{{ alias }}">{{ label }} — {{ alias }}</option>{% endfor %}
         </select>
       </label>

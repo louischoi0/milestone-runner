@@ -56,9 +56,10 @@ class Scheduler:
         return (max((i["position"] for i in items), default=0)) + 1
 
     async def enqueue(self, *, mkey: str, mid: str, scope: str, auto_gate: bool, note: str,
-                      model: Optional[str] = None) -> dict:
+                      model: Optional[str] = None, billing: Optional[str] = None) -> dict:
         from .executor import check_model
         model = check_model(model)
+        billing = self.ex.check_billing(billing)
         async with self._lock:
             for i in await asyncio.to_thread(self.store.queue_items, ("queued", "running")):
                 if i["mkey"] == mkey and i["scope"] == scope:
@@ -70,9 +71,41 @@ class Scheduler:
             await asyncio.to_thread(self.store.queue_insert, item)
             if model:
                 await asyncio.to_thread(self.store.queue_update, qid, model=model)
-            item["model"] = model
+            if billing != "subscription":
+                await asyncio.to_thread(self.store.queue_update, qid, billing=billing)
+            item["model"], item["billing"] = model, billing
         self._wake.set()
         return item
+
+    EDITABLE = ("model", "billing", "note", "auto_gate")
+
+    async def edit(self, qid: int, changes: dict) -> dict:
+        """Changes the settings of a queued item (not a running or finished
+        one: a running session keeps what it started with). Takes effect when
+        the item starts."""
+        from .executor import check_model
+        upd: dict = {}
+        if "model" in changes:
+            upd["model"] = check_model(changes["model"])
+        if "billing" in changes:
+            upd["billing"] = self.ex.check_billing(changes["billing"])
+        if "note" in changes:
+            note = str(changes["note"] or "")
+            if len(note) > 4000:
+                raise ValueError("note is at most 4000 characters")
+            upd["note"] = note
+        if "auto_gate" in changes:
+            upd["auto_gate"] = bool(changes["auto_gate"])
+        if not upd:
+            raise ValueError("nothing to change (model, billing, note, auto_gate)")
+        async with self._lock:
+            item = await asyncio.to_thread(self.store.queue_item, qid)
+            if item is None:
+                raise KeyError("no such item")
+            if item["state"] != "queued":
+                raise ValueError(f"the item is {item['state']}; only a queued item can be edited")
+            await asyncio.to_thread(self.store.queue_update, qid, **upd)
+            return await asyncio.to_thread(self.store.queue_item, qid)
 
     async def move(self, qid: int, direction: int) -> None:
         async with self._lock:
@@ -230,7 +263,7 @@ class Scheduler:
             run = await self.ex.start(mkey=item["mkey"], mid=m["mid"], sid=item["scope"],
                                       order_path=m["order_path"], note=item.get("note") or "",
                                       resume_of=resume_row, auto_gate=bool(item["auto_gate"]),
-                                      model=item.get("model"))
+                                      model=item.get("model"), billing=item.get("billing"))
         except Exception as e:
             await self._finish(item, "failed", f"could not start: {e}", pause=True)
             return
