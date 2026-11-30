@@ -33,17 +33,23 @@
        One run at a time on this host.</p>
   {% else %}
   <form method="post" action="/m/{{ m.key }}/run" class="go-form">
-    <label>Stage
+    <label>Scope
       <select name="sid" required>
-        {% for s in stages %}<option value="{{ s.sid }}" {{ 'selected' if next_stage and s.sid == next_stage.sid }}>{{ s.sid }}{{ ' (landed)' if s.landed }} — {{ s.title[:60] }}</option>{% endfor %}
+        <option value="ALL" selected>Whole milestone — every stage not yet landed ({{ stages|rejectattr('landed')|list|length }} of {{ stages|length }})</option>
+        {% for s in stages %}<option value="{{ s.sid }}">Stage {{ s.sid }}{{ ' (landed)' if s.landed }} — {{ s.title[:60] }}</option>{% endfor %}
       </select>
     </label>
     <label>Note to the session (optional)
       <textarea name="note" rows="3" maxlength="4000" placeholder="Anything to add to the fixed stage prompt"></textarea>
     </label>
     <p class="muted">Starts Claude Code in <code>~/workspaces/ckdbs/.claude/worktrees/wf-{{ m.mid|lower }}</code> on branch
-      <code>wf-{{ m.mid|lower }}</code> (cut from origin/dev), in workflow mode on this order. It stops at the land step.
+      <code>wf-{{ m.mid|lower }}</code> (cut from origin/dev), in workflow mode on this order. A whole-milestone run works the stages in order on that branch, stops at every operator item and failed gate, and stops at the land step of the close; a single-stage run stops at that stage's land step.
       Pushes to main and force pushes are refused; a push other than to <code>wf-{{ m.mid|lower }}</code> waits for your approval.</p>
+    <label class="switch"><input type="checkbox" name="auto_gate" value="on">
+      <span><b>Auto gate</b> — on: where the order or the rules need the operator's decision (an unmarked item, a rule change),
+      the session adopts CLA's proposal, records it as adopted under auto gate, and runs to the end of the milestone, including the
+      merge into dev and the push of dev at the close. Off: it stops and waits for you. Either way: no push to main, no force push,
+      failed gates are fixed rather than passed, and host-level commands still wait for you.</span></label>
     <button type="submit" class="primary">Go ahead</button>
   </form>
   {% endif %}
@@ -52,7 +58,7 @@
   <ul class="list">
     {% for r in runs %}
     <li><a href="/runs/{{ r.id }}">{{ r.started_at.strftime('%Y-%m-%d %H:%M') }}</a>
-      <span class="pill run-{{ r.state }}">{{ r.state }}</span> {{ r.sid }}
+      <span class="pill run-{{ r.state }}">{{ r.state }}</span>{% if r.auto_gate %} <span class="badge wait">auto gate</span>{% endif %} {{ 'whole milestone' if r.sid == 'ALL' else r.sid }}
       {% if r.cost is not none %}<span class="muted">${{ r.cost }}</span>{% endif %}
       {% if r.outcome %}<span class="muted">· {{ r.outcome }}</span>{% endif %}</li>
     {% endfor %}

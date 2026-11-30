@@ -3,7 +3,8 @@
 {% block body %}
 <p class="crumb"><a href="/runs">Runs</a> / <a href="/m/{{ r.mkey }}">{{ r.mkey }}</a> / {{ r.sid }}</p>
 <div id="run" data-run="{{ r.id }}" data-live="{{ 'yes' if live else 'no' }}">
-<h1><span class="mid">{{ r.mkey }}</span> {{ r.sid }} <span id="state" class="pill run-{{ r.state }}">{{ r.state }}</span></h1>
+<h1><span class="mid">{{ r.mkey }}</span> {{ 'whole milestone' if r.sid == 'ALL' else r.sid }} <span id="state" class="pill run-{{ r.state }}">{{ r.state }}</span>
+  <span id="autogate-badge" class="badge wait" {{ '' if r.auto_gate else 'hidden' }}>auto gate</span></h1>
 
 <dl class="facts">
   <div><dt>started</dt><dd>{{ r.started_at.strftime('%Y-%m-%d %H:%M:%S') }} UTC</dd></div>
@@ -19,6 +20,11 @@
 
 <div id="lasterror" class="banner err" hidden></div>
 
+<section class="panel" id="stages-live" hidden>
+  <h2>Stages in this run</h2>
+  <ol class="list compact stage-marks"></ol>
+</section>
+
 <section id="approvals" class="panel" hidden>
   <h2>Waiting for you</h2>
   <ul id="approval-list" class="list"></ul>
@@ -32,6 +38,7 @@
       <button type="submit" class="primary">Send</button>
       <button type="button" id="interrupt">Interrupt</button>
       <button type="button" id="stop" class="danger">Stop run</button>
+      <label class="switch inline"><input type="checkbox" id="autogate" {{ 'checked' if r.auto_gate }}> <b>Auto gate</b></label>
     </div>
   </form>
 </section>
@@ -39,6 +46,7 @@
   <form id="resume-form">
     <label for="resume-text">Resume this session (starts a new run on the same session)</label>
     <textarea id="resume-text" rows="2" placeholder="Optional first prompt"></textarea>
+    <label class="switch inline"><input type="checkbox" id="resume-autogate" {{ 'checked' if r.auto_gate }}> <b>Auto gate</b></label>
     <div class="buttons"><button type="submit" class="primary">Resume</button></div>
   </form>
 </section>

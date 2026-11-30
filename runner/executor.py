@@ -16,6 +16,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import subprocess
 import time
 from dataclasses import dataclass, field
@@ -23,12 +24,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
-from .policy import Decision, describe, tool_decision
+from .policy import Decision, auto_gate_allows, describe, tool_decision
 from .store import Store, mask_secrets
 
 log = logging.getLogger("runner.executor")
 
 ACTIVE_STATES = ("starting", "running", "waiting", "interrupted", "idle")
+MAX_AUTO_CONTINUES = 40
 
 
 @dataclass
@@ -69,6 +71,9 @@ class Run:
     cost: Optional[float] = None
     turns: Optional[int] = None
     errors: int = 0
+    auto_gate: bool = False
+    auto_continues: int = 0
+    finished_marker: Optional[str] = None     # "closed" / "landed" / "stopped: ..."
     ended_at: Optional[datetime] = None
     events: list[dict] = field(default_factory=list)
     approvals: dict[int, Approval] = field(default_factory=dict)
@@ -82,6 +87,8 @@ class Run:
             "id": self.id, "mkey": self.mkey, "sid": self.sid, "branch": self.branch,
             "worktree": self.worktree, "session_id": self.session_id, "state": self.state,
             "outcome": self.outcome, "cost": self.cost, "turns": self.turns, "errors": self.errors,
+            "auto_gate": self.auto_gate, "auto_continues": self.auto_continues,
+            "finished_marker": self.finished_marker,
             "started_at": self.started_at.isoformat(), "ended_at": self.ended_at and self.ended_at.isoformat(),
             "pending": [{"id": a.id, "tool": a.tool, "ask": a.ask, "reason": a.reason}
                         for a in self.approvals.values() if a.answer is None],
@@ -89,19 +96,66 @@ class Run:
         }
 
 
-def build_prompt(mid: str, sid: str, order_path: str, worktree: str, branch: str, note: str) -> str:
-    """The fixed, short stage prompt of §3.5. The work order and CLAUDE.md
-    carry everything else."""
-    lines = [
-        f"Run workflow mode on milestone {mid}, work order `{order_path}`, stage {sid}.",
-        f"This session already runs in the milestone's worktree `{worktree}` on branch `{branch}`, "
-        "cut from origin/dev (docs/rules/rule-dev-branch.md); do not create or enter another worktree.",
-        "Follow CLAUDE.md's Session Workflow and docs/rules/rule-workflow-mode.md as written.",
-        "Stop and report at the land step: what the review found, what the suite showed, what the merge "
-        "resolved. Do not merge into dev or push dev without the operator's word; never push main.",
-        "When you need the operator, write the question as plain text and end the turn; the answer "
-        "arrives as the next prompt.",
-    ]
+ALL_STAGES = "ALL"
+
+
+AUTO_GATE_ON = (
+    "AUTO GATE is ON for this run, by the operator's standing word for it. Where the order or the rules "
+    "reserve a decision for the operator - an unmarked operator item, a quiet-wrong decision, opening a "
+    "written order, a change to a rule or a contract the work needs - do not ask: adopt CLA's proposal "
+    "(the order's proposed option, or the one you would propose), record it in the order's Marks as "
+    "\"CLA's proposal, adopted under auto gate (runner run {run})\", and continue. Gates still gate: a failed "
+    "review, a red or unrun suite, or a measured regression is fixed and the gate re-run, never reported as "
+    "a pass; one that cannot be fixed ends the run with the stop marker. At the milestone close, merging the "
+    "work branch into dev with --no-ff and pushing dev (rule-dev-branch.md) is part of the run. Never push "
+    "main, never force push.")
+AUTO_GATE_OFF = (
+    "AUTO GATE is OFF: stop and wait for the operator's word at every point the order or the rules reserve "
+    "for it, and at the land step.")
+AUTO_CONTINUE = (
+    "Auto gate: the operator is not answering this run. Where your last turn asked for a decision, adopt "
+    "your proposal, record it as adopted under auto gate, and continue to the end of the {scope}. If you "
+    "stopped on a failed gate, fix it and re-run the gate; if it cannot be fixed, end with the stop marker.")
+
+
+def build_prompt(mid: str, sid: str, order_path: str, worktree: str, branch: str, note: str,
+                 auto_gate: bool = False, run_id: int = 0) -> str:
+    """The fixed, short prompt of §3.5. The work order and CLAUDE.md carry
+    everything else. `sid == ALL_STAGES` runs the whole milestone: every
+    stage not yet landed, in the order's written order, as one
+    workflow-mode run (rule-workflow-mode.md: a run is scoped to one
+    milestone)."""
+    where = (f"This session already runs in the milestone's worktree `{worktree}` on branch `{branch}`, "
+             "cut from origin/dev (docs/rules/rule-dev-branch.md); do not create or enter another worktree.")
+    if sid == ALL_STAGES:
+        lines = [
+            f"Run workflow mode on milestone {mid}, work order `{order_path}`: the whole milestone, every "
+            "stage the order's Stage log does not yet record as landed, in the order's written order.",
+            where,
+            "Follow CLAUDE.md's Session Workflow and docs/rules/rule-workflow-mode.md as written, per stage: "
+            "the review, the full suite, the commit on the work branch and the Stage log entry. Each stage "
+            f"accumulates on `{branch}`; you may push `{branch}` as a backup.",
+            "Stop and wait for the operator at every point the order reserves for the operator's word (an "
+            "unmarked operator item a stage depends on, a quiet-wrong decision), at a failed review, a red or "
+            "unrun suite, or a measured regression.",
+            "At the milestone close, stop and report at the land step: what the reviews found, what the "
+            "suites showed, the close measurement, what the merge resolved. Do not merge into dev or push dev "
+            "without the operator's word; never push main.",
+        ]
+    else:
+        lines = [
+            f"Run workflow mode on milestone {mid}, work order `{order_path}`, stage {sid}.",
+            where,
+            "Follow CLAUDE.md's Session Workflow and docs/rules/rule-workflow-mode.md as written.",
+            "Stop and report at the land step: what the review found, what the suite showed, what the merge "
+            "resolved. Do not merge into dev or push dev without the operator's word; never push main.",
+        ]
+    lines.append(AUTO_GATE_ON.format(run=run_id) if auto_gate else AUTO_GATE_OFF)
+    end = (f"`MILESTONE {mid} closed` when the close is done, or `MILESTONE {mid} stopped: <reason>`"
+           if sid == ALL_STAGES else f"`STAGE {sid} landed`, or `STAGE {sid} stopped: <reason>`")
+    lines.append("When you need the operator, write the question as plain text and end the turn; the answer "
+                 "arrives as the next prompt. Begin each stage with a line `STAGE <id> started` and end it with "
+                 f"`STAGE <id> landed` or `STAGE <id> stopped: <reason>`. End the run with the line {end}.")
     if note.strip():
         lines.append("Operator note: " + note.strip())
     return "\n".join(lines)
@@ -173,16 +227,18 @@ class Executor:
     # -- start / control -----------------------------------------------------
 
     async def start(self, *, mkey: str, mid: str, sid: str, order_path: str, note: str = "",
-                    resume_of: Optional[dict] = None) -> Run:
+                    resume_of: Optional[dict] = None, auto_gate: bool = False) -> Run:
         if self.active() is not None:
             raise RuntimeError(f"run {self.active().id} is active; one run at a time (N2)")
         await asyncio.to_thread(self._init_ids)
         branch, wt = await asyncio.to_thread(self.prepare_worktree, mid)
+        run_id = int(time.time() * 1000)
         if resume_of:
             prompt = note.strip() or "The runner restarted. Report where you are, then continue."
+            prompt += "\n" + (AUTO_GATE_ON.format(run=run_id) if auto_gate else AUTO_GATE_OFF)
         else:
-            prompt = build_prompt(mid, sid, order_path, str(wt), branch, note)
-        run = Run(id=int(time.time() * 1000), mkey=mkey, mid=mid, sid=sid, order_path=order_path,
+            prompt = build_prompt(mid, sid, order_path, str(wt), branch, note, auto_gate, run_id)
+        run = Run(id=run_id, auto_gate=auto_gate, mkey=mkey, mid=mid, sid=sid, order_path=order_path,
                   branch=branch, worktree=str(wt), prompt=prompt, started_at=datetime.now(timezone.utc),
                   resumed_from=resume_of["id"] if resume_of else None,
                   resume_session=resume_of["session_id"] if resume_of else None)
@@ -190,10 +246,15 @@ class Executor:
         await asyncio.to_thread(self.store.run_insert, {
             "id": run.id, "mkey": mkey, "sid": sid, "branch": branch, "worktree": str(wt), "prompt": prompt,
             "session_id": run.resume_session, "resumed_from": run.resumed_from, "started_at": run.started_at,
-            "state": run.state})
+            "state": run.state, "auto_gate": auto_gate})
         self.runs[run.id] = run
         run.task = asyncio.create_task(self._main(run), name=f"run-{run.id}")
         return run
+
+    async def set_auto_gate(self, run: Run, on: bool) -> None:
+        if run.state not in ACTIVE_STATES:
+            raise RuntimeError(f"run is {run.state}")
+        await run.commands.put(("auto_gate", on))
 
     async def send(self, run: Run, text: str) -> None:
         if run.state not in ACTIVE_STATES:
@@ -257,6 +318,9 @@ class Executor:
             what = describe(tool, inp)
             if d.action == "allow":
                 return PermissionResultAllow()
+            if d.action == "ask" and run.auto_gate and auto_gate_allows(tool, inp):
+                await self._emit(run, "auto-approved", tool=tool, ask=what, reason=d.reason)
+                return PermissionResultAllow()
             if d.action == "deny":
                 run.errors += 1
                 await self._emit(run, "denied", tool=tool, ask=what, reason=d.reason)
@@ -299,6 +363,15 @@ class Executor:
             stderr=lambda line: log.debug("claude[%s]: %s", run.id, line),
         )
 
+    _END = re.compile(r"\b(MILESTONE|STAGE)\s+([A-Z]{2}(?:-S[0-9a-z-]+)?)\s+(closed|landed|stopped)(?::\s*(.*))?")
+
+    def _markers(self, run: Run, text: str) -> None:
+        for kind, ident, what, why in self._END.findall(text or ""):
+            if run.sid == ALL_STAGES and kind == "MILESTONE" and ident == run.mid:
+                run.finished_marker = what if what != "stopped" else f"stopped: {why.strip()[:200]}"
+            elif run.sid != ALL_STAGES and kind == "STAGE" and ident == run.sid and what != "started":
+                run.finished_marker = what if what != "stopped" else f"stopped: {why.strip()[:200]}"
+
     async def _render(self, run: Run, msg: Any) -> None:
         from claude_agent_sdk import (AssistantMessage, ResultMessage, SystemMessage, TextBlock, ThinkingBlock,
                                       ToolResultBlock, ToolUseBlock, UserMessage)
@@ -319,6 +392,8 @@ class Executor:
                 await self._emit(run, "error", text=str(msg.error))
             for b in msg.content:
                 if isinstance(b, TextBlock):
+                    if not msg.parent_tool_use_id:
+                        self._markers(run, b.text)
                     await self._emit(run, "text", text=b.text, sub=bool(msg.parent_tool_use_id))
                 elif isinstance(b, ThinkingBlock):
                     if b.thinking:
@@ -355,9 +430,20 @@ class Executor:
                 outcome = f"turn limit {self.limits.max_turns} reached"
             elif "budget" in (msg.subtype or "") or "budget" in (msg.terminal_reason or ""):
                 outcome = f"cost limit ${self.limits.max_budget_usd} reached"
+            done = run.finished_marker is not None
+            if done and not interrupted:
+                outcome = outcome or f"finished: {run.finished_marker}"
             await self._set(run, state=state, cost=msg.total_cost_usd, turns=msg.num_turns,
                             outcome=outcome or ("interrupted by the operator" if interrupted
                                                 else "turn ended; waiting for the operator"))
+            if (run.auto_gate and not interrupted and not done and outcome is None
+                    and run.auto_continues < MAX_AUTO_CONTINUES):
+                run.auto_continues += 1
+                scope = "milestone" if run.sid == ALL_STAGES else f"stage {run.sid}"
+                await run.commands.put(("auto", AUTO_CONTINUE.format(scope=scope)))
+            elif run.auto_gate and not done and run.auto_continues >= MAX_AUTO_CONTINUES:
+                await self._set(run, outcome=f"auto gate stopped after {MAX_AUTO_CONTINUES} automatic "
+                                             "continues without the end marker; waiting for the operator")
 
     async def _main(self, run: Run) -> None:
         from claude_agent_sdk import ClaudeSDKClient
@@ -394,7 +480,25 @@ class Executor:
                         get.cancel()
                         continue
                     cmd, arg = get.result()
-                    if cmd == "prompt":
+                    if cmd == "auto":
+                        if run.state != "idle" or not run.auto_gate:
+                            continue          # the operator spoke or switched it off meanwhile
+                        await self._emit(run, "operator", text=arg, auto=True)
+                        await self._set(run, state="running", outcome=None)
+                        await client.query(arg)
+                    elif cmd == "auto_gate":
+                        run.auto_gate = bool(arg)
+                        await self._emit(run, "operator", text=f"(auto gate {'ON' if arg else 'OFF'})")
+                        await asyncio.to_thread(self.store.run_update, run.id, auto_gate=run.auto_gate)
+                        note = (AUTO_GATE_ON.format(run=run.id) if arg else AUTO_GATE_OFF)
+                        if run.state in ("idle", "interrupted"):
+                            if arg and run.finished_marker is None:
+                                await self._set(run, state="running", outcome=None)
+                                scope = "milestone" if run.sid == ALL_STAGES else f"stage {run.sid}"
+                                await client.query(note + "\n" + AUTO_CONTINUE.format(scope=scope))
+                        else:
+                            await client.query("Operator: " + note)
+                    elif cmd == "prompt":
                         await self._emit(run, "operator", text=arg)
                         await self._set(run, state="running", outcome=None)
                         await client.query(arg)

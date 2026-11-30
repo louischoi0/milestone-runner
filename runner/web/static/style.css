@@ -175,3 +175,7 @@ ol.log { list-style: none; padding: 0; margin: 0; }
 .approval pre.cmd { white-space: pre-wrap; overflow-wrap: anywhere; background: var(--bg); padding: 6px; border-radius: 6px; }
 .approval { display: grid; gap: 6px; }
 @media (max-width: 640px) { .split { grid-template-columns: 1fr; } }
+
+.switch { display: flex; gap: 8px; align-items: flex-start; font-size: 0.85rem; color: var(--muted); }
+.switch input { width: auto; margin-top: 3px; }
+.switch.inline { align-items: center; margin-left: auto; color: var(--ink); }

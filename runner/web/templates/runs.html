@@ -12,7 +12,7 @@
   <tr>
     <td><a href="/runs/{{ r.id }}">{{ r.started_at.strftime('%Y-%m-%d %H:%M') }}</a></td>
     <td><a href="/runs?m={{ r.mkey }}">{{ r.mkey }}</a></td>
-    <td>{{ r.sid }}</td>
+    <td>{{ 'whole milestone' if r.sid == 'ALL' else r.sid }}</td>
     <td><span class="pill run-{{ r.state }}">{{ r.state }}</span></td>
     <td>{% if r.ended_at %}{{ ((r.ended_at - r.started_at).total_seconds() // 60)|int }} min{% else %}—{% endif %}</td>
     <td>{% if r.cost is not none %}${{ r.cost }}{% else %}—{% endif %}</td>

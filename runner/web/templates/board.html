@@ -21,7 +21,7 @@
 {% endmacro %}
 {% block body %}
 {% if active %}
-<a class="banner live" href="/runs/{{ active.id }}">Run {{ active.id }}: {{ active.mkey }} {{ active.sid }} is {{ active.state }} →</a>
+<a class="banner live" href="/runs/{{ active.id }}">Run {{ active.id }}: {{ active.mkey }} {{ 'whole milestone' if active.sid == 'ALL' else active.sid }} is {{ active.state }} →</a>
 {% endif %}
 <section class="summary">
   <div><b>{{ total }}</b><span>milestones</span></div>

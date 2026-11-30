@@ -46,6 +46,18 @@
     if (ended) document.getElementById('resume-panel').hidden = false;
   }
 
+  function stageMark(sid, what) {
+    var box = document.getElementById('stages-live');
+    if (!box) return;
+    box.hidden = false;
+    var li = document.getElementById('stg-' + sid);
+    if (!li) { li = el('li'); li.id = 'stg-' + sid; box.querySelector('ol').appendChild(li); }
+    li.textContent = '';
+    li.appendChild(el('b', null, sid + ' '));
+    li.appendChild(el('span', 'pill ' + (what === 'landed' ? 'ok' : what === 'stopped' ? 'st-open' : 'run-running'), what));
+    if (what === 'stopped') issue('stage', sid + ' stopped');
+  }
+
   function approval(ev) {
     var sec = document.getElementById('approvals');
     var list = document.getElementById('approval-list');
@@ -75,9 +87,18 @@
     switch (ev.kind) {
       case 'operator':
         li = el('li', 'ev operator'); li.appendChild(time(ev));
-        li.appendChild(el('div', 'who', ev.first ? 'stage prompt' : 'operator'));
+        li.appendChild(el('div', 'who', ev.first ? 'run prompt' : ev.auto ? 'auto gate' : 'operator'));
+        if (/^\(auto gate (ON|OFF)\)$/.test(ev.text || '')) {
+          var on = ev.text.indexOf('ON') >= 0;
+          document.getElementById('autogate-badge').hidden = !on;
+          var cb = document.getElementById('autogate'); if (cb) cb.checked = on;
+        }
         li.appendChild(el('pre', 'body', ev.text)); break;
       case 'text':
+        var mm = /STAGE\s+([A-Z]{2}-S[0-9a-z-]+)\s+(started|landed|stopped)/g, hit;
+        var fin = /MILESTONE\s+[A-Z]{2}\s+(closed|stopped)/.exec(ev.text || '');
+        if (fin) { document.getElementById('outcome').textContent = 'milestone ' + fin[1]; if (fin[1] === 'stopped') issue('milestone', ev.text.slice(0, 300)); }
+        while ((hit = mm.exec(ev.text || '')) !== null) stageMark(hit[1], hit[2]);
         li = el('li', 'ev text' + (ev.sub ? ' sub' : '')); li.appendChild(time(ev));
         li.appendChild(el('pre', 'body', ev.text)); break;
       case 'thinking':
@@ -110,6 +131,9 @@
         approval(ev);
         li = el('li', 'ev approval'); li.appendChild(time(ev));
         li.appendChild(el('div', 'who', 'waiting for approval')); li.appendChild(el('pre', 'body', ev.ask)); break;
+      case 'auto-approved':
+        li = el('li', 'ev approval'); li.appendChild(time(ev));
+        li.appendChild(el('div', 'who', 'approved by auto gate · ' + ev.reason)); li.appendChild(el('pre', 'body', ev.ask)); break;
       case 'approval-answer':
         var a = document.getElementById('approval-' + ev.id); if (a) a.remove();
         if (!ev.allow) issue('denied', 'operator denied approval ' + ev.id + (ev.note ? ': ' + ev.note : ''));
@@ -165,10 +189,15 @@
   document.getElementById('stop').onclick = function () {
     if (confirm('Stop this run? The session can be resumed later.')) post('/api/runs/' + id + '/stop');
   };
+  var ag = document.getElementById('autogate');
+  if (ag) ag.onchange = function () {
+    post('/api/runs/' + id + '/auto-gate', {on: ag.checked}).catch(function () { ag.checked = !ag.checked; });
+  };
   var rf = document.getElementById('resume-form');
   if (rf) rf.onsubmit = function (e) {
     e.preventDefault();
-    post('/api/runs/' + id + '/resume', {text: document.getElementById('resume-text').value})
+    post('/api/runs/' + id + '/resume', {text: document.getElementById('resume-text').value,
+      auto_gate: document.getElementById('resume-autogate').checked})
       .then(function (j) { location.href = '/runs/' + j.run; });
   };
 })();

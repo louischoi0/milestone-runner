@@ -22,7 +22,7 @@ from ..config import Config
 from ..parser import NOT_CLOSED, STATUSES
 from ..store import Store, StoreError
 from ..sync import Syncer
-from ..executor import ACTIVE_STATES, Executor
+from ..executor import ACTIVE_STATES, ALL_STAGES, Executor
 
 HERE = Path(__file__).parent
 COOKIE = "runner_session"
@@ -249,17 +249,18 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
 
     @app.post("/m/{key}/run")
     async def go_ahead(request: Request, key: str, sid: str = Form(..., max_length=32),
-                       note: str = Form("", max_length=4000)):
+                       note: str = Form("", max_length=4000), auto_gate: str = Form("off")):
         ex = need_executor()
         snap = snapshot()
         m = await asyncio.to_thread(store.milestone, snap["id"], key)
         if m is None or not m["order_path"]:
             raise HTTPException(404, "no milestone with a work order under that key")
         stages = {s["sid"] for s in await asyncio.to_thread(store.stages, snap["id"], key)}
-        if sid not in stages:
+        if sid != ALL_STAGES and sid not in stages:
             raise HTTPException(400, f"{sid} is not a stage of {key}")
         try:
-            run = await ex.start(mkey=key, mid=m["mid"], sid=sid, order_path=m["order_path"], note=note)
+            run = await ex.start(mkey=key, mid=m["mid"], sid=sid, order_path=m["order_path"], note=note,
+                                 auto_gate=auto_gate == "on")
         except RuntimeError as e:
             raise HTTPException(409, str(e))
         return RedirectResponse(f"/runs/{run.id}", status_code=303)
@@ -344,6 +345,11 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
         await need_executor().interrupt(live_or_409(run_id))
         return {"ok": True}
 
+    @app.post("/api/runs/{run_id}/auto-gate")
+    async def api_auto_gate(run_id: int, body: dict = Body(...)):
+        await need_executor().set_auto_gate(live_or_409(run_id), bool(body.get("on")))
+        return {"ok": True}
+
     @app.post("/api/runs/{run_id}/stop")
     async def api_stop(run_id: int):
         await need_executor().stop(live_or_409(run_id))
@@ -371,7 +377,7 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
         try:
             run = await ex.start(mkey=r["mkey"], mid=(m or {}).get("mid", r["mkey"].split(".")[0]), sid=r["sid"],
                                  order_path=(m or {}).get("order_path") or "", note=str(body.get("text", "")),
-                                 resume_of=r)
+                                 resume_of=r, auto_gate=bool(body.get("auto_gate", r.get("auto_gate"))))
         except RuntimeError as e:
             raise HTTPException(409, str(e))
         return {"ok": True, "run": run.id}

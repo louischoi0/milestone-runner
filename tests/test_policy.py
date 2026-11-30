@@ -42,3 +42,47 @@ def test_interactive_and_worktree_tools_are_refused_with_a_reason():
     assert tool_decision("AskUserQuestion", {}).action == "deny"
     assert tool_decision("EnterWorktree", {}).action == "deny"
     assert tool_decision("Edit", {"file_path": "x"}).action == "allow"
+
+
+def test_whole_milestone_prompt_scopes_the_run_to_the_milestone():
+    from runner.executor import ALL_STAGES, build_prompt
+    p = build_prompt("DY", ALL_STAGES, "instructions/x.md", "/w/wf-dy", "wf-dy", "")
+    assert "the whole milestone" in p and "wf-dy" in p and "never push main" in p
+    one = build_prompt("DY", "DY-S1", "instructions/x.md", "/w/wf-dy", "wf-dy", "be brief")
+    assert "stage DY-S1" in one and "Operator note: be brief" in one
+
+
+def test_auto_gate_lets_only_the_dev_landing_through():
+    from runner.policy import auto_gate_allows
+    b = lambda c: auto_gate_allows("Bash", {"command": c})
+    assert b("git push origin dev")
+    assert b("git checkout dev && git merge --no-ff wf-dy && git push origin dev")
+    assert not b("git push origin main")            # refused anyway, never auto-allowed
+    assert not b("git push --force origin dev")
+    assert not b("git push origin feature-x")
+    assert not b("sudo dnf install x")
+    assert not b("git push origin dev && sudo reboot")
+    assert not auto_gate_allows("Edit", {})
+
+
+def test_auto_gate_prompt_and_end_markers():
+    import asyncio
+    from runner.executor import ALL_STAGES, Executor, Limits, Run, build_prompt
+    on = build_prompt("DY", ALL_STAGES, "x.md", "/w", "wf-dy", "", auto_gate=True, run_id=7)
+    off = build_prompt("DY", ALL_STAGES, "x.md", "/w", "wf-dy", "", auto_gate=False)
+    assert "AUTO GATE is ON" in on and "runner run 7" in on and "MILESTONE DY closed" in on
+    assert "AUTO GATE is OFF" in off
+    from datetime import datetime, timezone
+    e = Executor.__new__(Executor)
+    r = Run(id=1, mkey="DY", mid="DY", sid=ALL_STAGES, order_path="x", branch="b", worktree="/w", prompt="",
+            started_at=datetime.now(timezone.utc))
+    e._markers(r, "STAGE DY-S1 landed\nnot yet")
+    assert r.finished_marker is None
+    e._markers(r, "MILESTONE DY stopped: suite red after three fixes")
+    assert r.finished_marker == "stopped: suite red after three fixes"
+    r2 = Run(id=2, mkey="DY", mid="DY", sid="DY-S1", order_path="x", branch="b", worktree="/w", prompt="",
+             started_at=datetime.now(timezone.utc))
+    e._markers(r2, "STAGE DY-S1 started")
+    assert r2.finished_marker is None
+    e._markers(r2, "STAGE DY-S1 landed")
+    assert r2.finished_marker == "landed"

@@ -56,7 +56,7 @@ SCHEMA: dict[str, str] = {
     "run": "id int64, mkey varchar(16), sid varchar(32), branch varchar(64), worktree varchar(256), "
            "prompt varchar(1024), session_id varchar(64) NULL, resumed_from int64 NULL, "
            "started_at timestamp, ended_at timestamp NULL, state varchar(24), outcome varchar(256) NULL, "
-           "cost decimal(12,6) NULL, turns int32 NULL, events int64, errors int32",
+           "cost decimal(12,6) NULL, turns int32 NULL, events int64, errors int32, auto_gate bool",
     "event": "id int64, run int64, seq int64, part int32, body varchar(4096)",
     "approval": "id int64, run int64, tool varchar(64), ask varchar(1024), reason varchar(256), "
                 "answer varchar(16) NULL, note varchar(512) NULL, asked_at timestamp, answered_at timestamp NULL",
@@ -246,7 +246,7 @@ class Store:
         # with the R1 shape once (a column added later would need SPARE slots).
         if "run" in have:
             try:
-                self.query("SELECT state, errors FROM run LIMIT 1")
+                self.query("SELECT state, errors, auto_gate FROM run LIMIT 1")
             except StoreError:
                 if not self.query("SELECT id FROM run LIMIT 1"):
                     for t in self.RUN_TABLES:
@@ -255,7 +255,8 @@ class Store:
                             have.discard(t)
         for name, cols in SCHEMA.items():
             if name not in have:
-                self.execute(f"CREATE TABLE {name} ({cols}) BTREE")
+                spare = " SPARE 8" if name in self.RUN_TABLES else ""   # room for ADD COLUMN later
+                self.execute(f"CREATE TABLE {name} ({cols}) BTREE{spare}")
                 made.append(name)
         return made
 
@@ -425,18 +426,19 @@ class Store:
     def run_insert(self, r: dict) -> None:
         self.execute(
             "INSERT INTO run (id, mkey, sid, branch, worktree, prompt, session_id, resumed_from, started_at, "
-            "ended_at, state, outcome, cost, turns, events, errors) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "ended_at, state, outcome, cost, turns, events, errors, auto_gate) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             [p_int(r["id"]), p_text(r["mkey"]), p_text(r["sid"]), p_text(r["branch"]), p_text(r["worktree"]),
              p_text(fit(r["prompt"])), p_text(r.get("session_id")),
              (kwp.T_INT64, 0, None) if r.get("resumed_from") is None else p_int(r["resumed_from"]),
              p_ts(r["started_at"]), p_ts(None), p_text(r["state"]), p_text(None),
-             p_dec(None), (kwp.T_INT32, 0, None), p_int(0), p_int(0, kwp.T_INT32)])
+             p_dec(None), (kwp.T_INT32, 0, None), p_int(0), p_int(0, kwp.T_INT32),
+             p_bool(bool(r.get("auto_gate")))])
 
     def run_update(self, run_id: int, **f) -> None:
         enc = {"session_id": p_text, "state": p_text, "outcome": lambda v: p_text(None if v is None else fit(v, 700)),
                "ended_at": p_ts, "cost": p_dec, "turns": lambda v: p_int(v, kwp.T_INT32),
-               "events": p_int, "errors": lambda v: p_int(v, kwp.T_INT32)}
+               "events": p_int, "errors": lambda v: p_int(v, kwp.T_INT32), "auto_gate": p_bool}
         cols = [k for k in f if k in enc]
         if not cols:
             return

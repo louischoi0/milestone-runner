@@ -82,3 +82,19 @@ def describe(tool: str, inp: dict[str, Any]) -> str:
         return shlex.join(f"{k}={v}" for k, v in list(inp.items())[:4])
     except Exception:
         return str(inp)[:300]
+
+
+_DEV_PUSH = re.compile(r"\bgit\b(?:\s+-C\s+\S+)?\s+push\s+(?:-u\s+|--set-upstream\s+)?origin\s+(?:HEAD:)?(?:refs/heads/)?dev\s*$")
+
+
+def auto_gate_allows(tool: str, inp: dict[str, Any]) -> bool:
+    """Under auto gate, the held calls that are the milestone's own landing
+    (rule-dev-branch.md: merge the work branch into dev, push dev) go
+    through. Everything else the policy holds still waits: host-level and
+    destructive commands are not operator decisions in an order."""
+    if tool != "Bash":
+        return False
+    cmd = " ".join(str(inp.get("command", "")).split())
+    parts = [p for p in re.split(r"\s*(?:&&|;|\n)\s*", cmd) if p]
+    held = [p for p in parts if bash_decision(p).action != "allow"]
+    return bool(held) and all(_DEV_PUSH.search(p) and bash_decision(p).action == "ask" for p in held)
