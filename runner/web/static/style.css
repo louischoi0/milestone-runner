@@ -135,7 +135,7 @@ input[type="checkbox"] { width: 16px; height: 16px; margin: 0; accent-color: var
   font-size: 0.8rem; font-weight: 500; line-height: 1; border-radius: var(--r-full); white-space: nowrap;
   background: var(--chip); color: var(--muted); border: 1px solid transparent; }
 .pill { font-weight: 600; }
-.badge.wait, .badge.conflict, .badge.t-item, .pill.st-open { background: var(--warn-bg); color: var(--warn); }
+.badge.wait, .badge.conflict, .badge.t-item, .badge.t-warning, .pill.st-open { background: var(--warn-bg); color: var(--warn); }
 .badge.parse, .badge.t-parse, .badge.t-store { background: var(--err-bg); color: var(--err); }
 .badge.t-gap { color: var(--ink-2); }
 .badge.model { font-family: var(--mono); font-weight: 500; color: var(--written); }

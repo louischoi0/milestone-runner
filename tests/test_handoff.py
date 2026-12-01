@@ -22,9 +22,9 @@ class NullStore:
         return lambda *a, **k: 1
 
 
-def result(reason=None, text="", turns=3, error=False):
+def result(reason=None, text="", turns=3, error=False, cost=0.5):
     return sdk.ResultMessage(subtype="error_during_execution" if reason else "success", duration_ms=1,
-                             duration_api_ms=1, is_error=error, num_turns=turns, session_id="s", total_cost_usd=0.5,
+                             duration_api_ms=1, is_error=error, num_turns=turns, session_id="s", total_cost_usd=cost,
                              result=text, terminal_reason=reason)
 
 
@@ -172,7 +172,7 @@ def world(monkeypatch, tmp_path):
     monkeypatch.setattr(ex_mod, "HANDOFF_TURN_MIN_S", 0.0)
 
     def make(**limits):
-        lim = Limits(**{"max_turns": 50, "max_budget_usd": 5.0, "max_wall_s": 600, "session_max_s": 0,
+        lim = Limits(**{"max_turns": 50, "cost_warn_usd": 5.0, "max_wall_s": 600, "session_max_s": 0,
                         "session_wait_s": 5, **limits})
         ex = Executor(NullStore(), tmp_path, lim)
         ex.prepare_worktree = lambda mid: (f"wf-{mid.lower()}", tmp_path)
@@ -531,3 +531,69 @@ def test_the_prompt_states_the_time_budget_for_tests(monkeypatch):
     assert (span_words(7200), span_words(7500), span_words(90)) == ("2 h", "2 h 5 min", "2 min")
     assert ex_mod.HANDOFF_PROMPT.format(why=ex_mod.HANDOFF_WHY["requeue"]).startswith(
         "The operator has put this milestone back in the work queue. A new session")
+
+
+def test_a_cost_past_the_figure_is_a_warning_and_the_session_goes_on(world):
+    """Operator, 2026-12-02: the budget limit does not stop a run, it warns.
+    The figure is not given to the CLI either, which would end the session at
+    it and show the session what is left of it after every step."""
+    costs = iter([4.0, 6.0, 7.0, 16.0])
+
+    async def work(s):
+        await s.out.put(say("stage one is built"))
+        await s.out.put(result(cost=next(costs)))
+
+    async def answer(s):
+        cost = next(costs, None)
+        if cost is None:
+            await s.out.put(say("MILESTONE ZZ closed"))
+            await s.out.put(result(cost=17.0))
+        else:
+            await s.out.put(say("continuing"))
+            await s.out.put(result(cost=cost))
+    Session.work = work
+
+    async def go(monkey):
+        monkey.setattr(Session, "_answer", answer)
+        ex = world()                            # cost_warn_usd=5.0
+        run = await start(ex)
+        await until(lambda: run.finished_marker is not None and run.state == "idle")
+        s = Session.made[0]
+        assert s.options.max_budget_usd is None                         # the CLI holds no cost limit
+        warned = [e for e in run.events if e["kind"] == "warning"]
+        # $4: none. $6: past $5. $7: the same $5, not said twice. $16: past $15. $17: the same.
+        assert [e["cost"] for e in warned] == [6.0, 16.0]
+        assert "past $5 " in warned[0]["text"] and "past $15 " in warned[1]["text"]
+        assert "not stopped" in warned[0]["text"]
+        assert run.auto_continues == 4 and s.interrupts == []           # it went on, to its end marker
+        assert not any("has cost $" in q or "USD budget" in q for _, q in s.queries)    # the session is not told
+        assert run.outcome == "finished: closed" and run.cost == 17.0
+        await end(ex)
+    with pytest.MonkeyPatch.context() as monkey:
+        asyncio.run(go(monkey))
+
+
+def test_no_warning_when_the_figure_is_zero(world):
+    async def work(s):
+        await s.out.put(say("MILESTONE ZZ closed"))
+        await s.out.put(result(cost=99.0))
+    Session.work = work
+
+    async def go():
+        ex = world(cost_warn_usd=0)
+        run = await start(ex)
+        await until(lambda: run.finished_marker is not None and run.state == "idle")
+        assert not [e for e in run.events if e["kind"] == "warning"]
+        await end(ex)
+    asyncio.run(go())
+
+
+def test_the_older_name_of_the_cost_figure_is_still_read(monkeypatch):
+    from runner.executor import limits_from_env
+    monkeypatch.delenv("RUNNER_COST_WARN_USD", raising=False)
+    monkeypatch.delenv("RUNNER_MAX_BUDGET_USD", raising=False)
+    assert limits_from_env().cost_warn_usd == 30.0
+    monkeypatch.setenv("RUNNER_MAX_BUDGET_USD", "45")
+    assert limits_from_env().cost_warn_usd == 45.0
+    monkeypatch.setenv("RUNNER_COST_WARN_USD", "60")
+    assert limits_from_env().cost_warn_usd == 60.0

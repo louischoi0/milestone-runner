@@ -93,7 +93,7 @@ What is not cut, and what is:
 | failure | what happens |
 |---|---|
 | the session's last turn has text but no closing line | that text (200 characters or more) is the handoff |
-| the session writes nothing, or not in time | the session is closed; the next run resumes the old session once, read only, and asks for the handoff (15 turns, $3); a background command of the old session has ended with it |
+| the session writes nothing, or not in time | the session is closed; the next run resumes the old session once, read only, and asks for the handoff (at most 15 turns; no cost limit, as for every session); a background command of the old session has ended with it |
 | that fails too | the next session is told to rebuild the state from the order's Stage log, the branch's commits, the worktree and the msync history |
 | the next run cannot start (the worktree, the billing key) | the old run ends `failed` with the reason; its queue item fails and that queue pauses, as for any run that could not start |
 
@@ -115,14 +115,15 @@ has its handoff in it and is told to continue. Not handled further.
 ## 5. Bounds
 
 - **Sessions in a row on one job: `RUNNER_MAX_SESSIONS` (8).** The eighth
-  session is not handed off; it ends at the other limits (turns, cost, the
-  wall clock of 4 h). Basis: without it a job that never reaches its end
-  marker would take a new session, and that session's cost limit, every 2
-  hours for ever. CLA's addition, not asked for by the operator; `0` removes
+  session is not handed off; it ends at the other limits (turns, the wall
+  clock of 4 h). Basis: without it a job that never reaches its end marker
+  would take a new session every 2 hours for ever. CLA's addition, not asked for by the operator; `0` removes
   it. The count is kept in the worker's memory and starts again after a
   worker restart.
-- The limits per session (`RUNNER_MAX_TURNS`, `RUNNER_MAX_BUDGET_USD`,
-  `RUNNER_MAX_WALL_S`) are unchanged and are per session, so per run.
+- The limits per session (`RUNNER_MAX_TURNS`, `RUNNER_MAX_WALL_S`) are
+  unchanged and are per session, so per run. A session's cost ends nothing
+  since 2026-12-02 (operator): past `RUNNER_COST_WARN_USD` the run's events
+  carry a warning (`docs/work-queues-and-workers.md` §9).
 
 ## 6. The time budget for tests
 

@@ -160,6 +160,9 @@
       case 'error':
         issue('error', ev.text); lastError(ev.text);
         li = el('li', 'ev error'); li.appendChild(time(ev)); li.appendChild(el('pre', 'body', ev.text)); break;
+      case 'warning':
+        issue('warning', ev.text);
+        li = el('li', 'ev meta', 'warning · ' + ev.text); break;
       case 'state':
         setState(ev); return;
       case 'system':

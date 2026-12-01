@@ -89,7 +89,6 @@ HANDOFF_SETTLE_S = 20.0         # a turn ended without the handoff: this long fo
 HANDOFF_TURN_MIN_S = 600.0      # the handoff's least time, whatever waiting came before it
 HANDOFF_MIN_CHARS = 200         # less text than this is no handoff: it is taken by resuming the session
 HANDOFF_MAX_TURNS = 15
-HANDOFF_MAX_BUDGET_USD = 3.0
 ACTIVE_STATES = ("starting", "running", "waiting", "interrupted", "idle")
 
 # Model per run: only the Fable and Opus families, newest version. An alias is
@@ -120,7 +119,13 @@ CLI_MAX_BUFFER = int(os.environ.get("RUNNER_CLI_BUFFER_MB", "64")) * 1024 * 1024
 @dataclass
 class Limits:
     max_turns: int = 300
-    max_budget_usd: float = 30.0
+    # A session's cost past this figure, and past each multiple of it, is a
+    # warning in the run's events and nothing else (operator, 2026-12-02: "do
+    # not stop for the budget limit, just warn"). It is not given to the CLI:
+    # the CLI ends a session at a cost limit, and shows the session what is
+    # left of it after every step ("USD budget: $19/$30; $11 remaining"), by
+    # which run 1796138320633 stopped itself at a stage boundary. 0 = no warning.
+    cost_warn_usd: float = 30.0
     max_wall_s: int = 4 * 3600
     # A session older than this is handed off to a new one; 0 = never.
     session_max_s: int = 2 * 3600
@@ -178,6 +183,7 @@ class Run:
     model: Optional[str] = None          # asked for; None = the CLI's default
     model_used: Optional[str] = None     # what the session reported at its start
     auto_continues: int = 0
+    cost_warned: int = 0                     # multiples of Limits.cost_warn_usd already warned of
     finished_marker: Optional[str] = None     # "closed" / "landed" / "stopped: ..."
     ended_at: Optional[datetime] = None
     events: list[dict] = field(default_factory=list)
@@ -598,8 +604,7 @@ class Executor:
 
     # -- the session ----------------------------------------------------------
 
-    def _options(self, run: Run, *, resume: Optional[str] = None, max_turns: Optional[int] = None,
-                 max_budget_usd: Optional[float] = None):
+    def _options(self, run: Run, *, resume: Optional[str] = None, max_turns: Optional[int] = None):
         from claude_agent_sdk import ClaudeAgentOptions
         env = {"RUNNER_RUN_ID": str(run.id), "GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never"}
         env.update(self.extra_env)
@@ -611,7 +616,7 @@ class Executor:
             resume=resume or run.resume_session,
             model=run.model,
             max_turns=max_turns or self.limits.max_turns,
-            max_budget_usd=max_budget_usd or self.limits.max_budget_usd,
+            # No max_budget_usd: no cost ends a session, and none is shown to it (Limits.cost_warn_usd).
             cli_path=self.cli_path,
             env=env,
             stderr=lambda line: self._stderr(run, line),
@@ -629,8 +634,7 @@ class Executor:
         texts: list[str] = []
         error = None
         try:
-            opts = self._options(run, resume=run.handoff_session, max_turns=HANDOFF_MAX_TURNS,
-                                 max_budget_usd=HANDOFF_MAX_BUDGET_USD)
+            opts = self._options(run, resume=run.handoff_session, max_turns=HANDOFF_MAX_TURNS)
             async with ClaudeSDKClient(options=opts) as client:
                 await client.query(ask)
                 async for msg in client.receive_response():
@@ -781,6 +785,7 @@ class Executor:
                              denials=len(msg.permission_denials or []))
             run.inflight.clear()
             run.turn_open, run.turn_ended_at = False, time.monotonic()
+            await self._cost_warning(run, msg.total_cost_usd)
             if run.rotate == "asked":
                 # A turn ended after the handoff was asked for. With the closing line it is the
                 # handoff; without, the session waits for what it left running, or this was the
@@ -800,8 +805,6 @@ class Executor:
             outcome = None
             if msg.subtype.startswith("error_max_turns") or msg.terminal_reason == "max_turns":
                 outcome = f"turn limit {self.limits.max_turns} reached"
-            elif "budget" in (msg.subtype or "") or "budget" in (msg.terminal_reason or ""):
-                outcome = f"cost limit ${self.limits.max_budget_usd} reached"
             done = run.finished_marker is not None
             if done and not interrupted:
                 outcome = outcome or f"finished: {run.finished_marker}"
@@ -817,6 +820,22 @@ class Executor:
             elif run.auto_gate and not done and run.auto_continues >= MAX_AUTO_CONTINUES:
                 await self._set(run, outcome=f"auto gate stopped after {MAX_AUTO_CONTINUES} automatic "
                                              "continues without the end marker; waiting for the operator")
+
+    async def _cost_warning(self, run: Run, cost: Optional[float]) -> None:
+        """The cost is known at a turn's end. Past the figure, and past each
+        multiple of it, the run's events say so once; the session is not told
+        and goes on."""
+        mark = self.limits.cost_warn_usd
+        if not mark or mark <= 0 or not cost:
+            return
+        times = int(cost // mark)
+        if times <= run.cost_warned:
+            return
+        run.cost_warned = times
+        text = (f"this session has cost ${cost:.2f}, past ${mark * times:g} (the runner warns at every "
+                f"${mark:g}); it is not stopped and is not told")
+        log.warning("run %s (%s): %s", run.id, run.mkey, text)
+        await self._emit(run, "warning", what="cost", text=text, cost=cost)
 
     # -- handoff at the session limit -----------------------------------------
 
@@ -1136,7 +1155,9 @@ def default_cli_path() -> Optional[str]:
 def limits_from_env() -> Limits:
     return Limits(
         max_turns=int(os.environ.get("RUNNER_MAX_TURNS", "300")),
-        max_budget_usd=float(os.environ.get("RUNNER_MAX_BUDGET_USD", "30")),
+        # RUNNER_MAX_BUDGET_USD is the older name, from when the figure ended a session.
+        cost_warn_usd=float(os.environ.get("RUNNER_COST_WARN_USD") or os.environ.get("RUNNER_MAX_BUDGET_USD")
+                            or "30"),
         max_wall_s=int(os.environ.get("RUNNER_MAX_WALL_S", str(4 * 3600))),
         session_max_s=int(os.environ.get("RUNNER_SESSION_MAX_S", str(2 * 3600))),
         session_wait_s=int(os.environ.get("RUNNER_SESSION_WAIT_S", str(90 * 60))),

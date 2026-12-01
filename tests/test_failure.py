@@ -29,7 +29,7 @@ class NullStore:
 
 
 def test_shutdown_marks_active_runs_lost_with_the_reason():
-    ex = Executor(NullStore(), Path("/nonexistent"), Limits(max_turns=1, max_budget_usd=1.0, max_wall_s=10))
+    ex = Executor(NullStore(), Path("/nonexistent"), Limits(max_turns=1, cost_warn_usd=1.0, max_wall_s=10))
     run = Run(id=1, mkey="EK", mid="EK", sid="ALL", order_path="o.md", branch="wf-ek", worktree="/x", prompt="p",
               started_at=datetime.now(timezone.utc), state="running")
     run.stderr_tail.append("line one")
@@ -58,7 +58,7 @@ def test_a_message_larger_than_the_sdk_default_is_read():
     one (run 1796145564166 failed on it)."""
     from claude_agent_sdk._internal.transport import subprocess_cli
     from runner.executor import CLI_MAX_BUFFER
-    ex = Executor(NullStore(), Path("/nonexistent"), Limits(max_turns=1, max_budget_usd=1.0, max_wall_s=10))
+    ex = Executor(NullStore(), Path("/nonexistent"), Limits(max_turns=1, cost_warn_usd=1.0, max_wall_s=10))
     run = Run(id=1, mkey="ZZ", mid="ZZ", sid="ALL", order_path="o.md", branch="wf-zz", worktree="/x", prompt="p",
               started_at=datetime.now(timezone.utc))
     opts = ex._options(run)

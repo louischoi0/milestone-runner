@@ -13,8 +13,8 @@ Environment=RUNNER_QUEUE=%i
 # the environment file to the address that reaches main.
 Environment=RUNNER_MAIN_URL=http://127.0.0.1:8740
 Environment=RUNNER_CKDBS_DIR=%h/workspaces/ckdbs
-# Run limits per session (N3).
-Environment=RUNNER_MAX_TURNS=300 RUNNER_MAX_BUDGET_USD=30 RUNNER_MAX_WALL_S=14400
+# Run limits per session (N3). The cost figure warns and stops nothing (operator, 2026-12-02).
+Environment=RUNNER_MAX_TURNS=300 RUNNER_COST_WARN_USD=30 RUNNER_MAX_WALL_S=14400
 # A session is handed off to a new one after 2 h; what is running then (a build, a test, a
 # measurement) is waited for, for at most 90 min; at most 8 sessions in a row on one job.
 Environment=RUNNER_SESSION_MAX_S=7200 RUNNER_SESSION_WAIT_S=5400 RUNNER_MAX_SESSIONS=8

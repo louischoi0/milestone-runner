@@ -72,7 +72,7 @@ EK, EL, ES` written; `CM` branch-only.
 | N1 | The repository (`origin/dev`) is the single source of truth for milestones and stages. The runner's database is an index and a run log; it can be rebuilt from the repository plus the run log. |
 | N1a | **All indexing and state storage uses kdbs 3.5.*.** No SQLite, no other database. The store is a separate kdbs server built from the newest `v3.5.z` tag on `main` (today `v3.5.1` @ `b95be2e86`), never from the `dev` tree the runner is changing, on its own port and data directory. Moving to a newer `v3.5.z` is the operator's act. |
 | N2 | One host, one active run. Benchmarks need a quiet host, so a milestone close that measures runs with nothing else on the machine. |
-| N3 | Every run has a turn limit, a cost limit and a wall-clock limit. Exceeding one stops the run and posts an inbox item. |
+| N3 | Every run has a turn limit, a cost limit and a wall-clock limit. Exceeding one stops the run and posts an inbox item. **Changed by the operator, 2026-12-02: the cost figure warns and stops nothing** (`RUNNER_COST_WARN_USD`, `docs/work-queues-and-workers.md` §9). An API key at its usage limit and a plan with no usage left are another matter and are not changed by this. |
 | N4 | The Claude Code run gets only the tools the Session Workflow needs (`--allowedTools` / SDK permission callback). A push to `main` is refused by the permission callback on every path; any other ref may be pushed. |
 | N5 | API key header on every request (the `cls` pattern); the page is not exposed without an access layer in front (§4.6). |
 | N6 | No secrets in logs or on the page (API keys, tokens are masked before storage). |
