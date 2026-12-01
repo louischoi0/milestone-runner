@@ -38,7 +38,7 @@ CSP = ("default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self';
        "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; "
        "object-src 'none'")
 ISSUE_TYPES = ("gap", "item", "parse", "store", "review", "gate")
-QUEUE_LEFT_MAX = 12
+QUEUE_LEFT_MAX = 5     # newest items per group on the board; /queue lists all
 CLOSED_GROUPS = ("closed", "closed-narrow", "closed-paper", "abandoned")
 
 
@@ -236,15 +236,17 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
         rows.sort(key=lambda i: i["ended_at"] or i["added_at"], reverse=True)
         seen: set = set()
         out: dict[str, list] = {"done": [], "pending": [], "removed": []}
+        total = {g: 0 for g in out}
         for i in rows:
             k = (i["mkey"], i["scope"])
             if k in seen or k in inq:
                 continue
             seen.add(k)
             g = "done" if i["state"] == "done" else ("removed" if i["state"] == "removed" else "pending")
+            total[g] += 1
             if len(out[g]) < QUEUE_LEFT_MAX:
                 out[g].append(i)
-        return out
+        return {**out, "total": total}
 
     @app.get("/", response_class=HTMLResponse)
     def board(request: Request):

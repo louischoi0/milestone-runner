@@ -27,6 +27,8 @@ import time
 from datetime import datetime, timezone
 from typing import Optional
 
+_EPOCH = datetime.min.replace(tzinfo=timezone.utc)
+
 from .executor import ACTIVE_STATES, Executor
 from .store import Store
 
@@ -131,8 +133,10 @@ class Scheduler:
                                     outcome="removed by the operator")
 
     async def requeue(self, qid: int) -> None:
-        """Puts a failed or stopped item back at the head of the queue; its
-        last session is resumed rather than started afresh."""
+        """Puts a failed, stopped or removed item back at the head of the
+        queue. It came out of the queue, so its last session is not resumed
+        to go on working: that session writes a handoff, and a new session
+        takes the handoff over and does the work."""
         async with self._lock:
             item = await asyncio.to_thread(self.store.queue_item, qid)
             if item is None or item["state"] not in ("failed", "stopped", "removed"):
@@ -140,7 +144,8 @@ class Scheduler:
             queued = await asyncio.to_thread(self.store.queue_items, ("queued",))
             pos = min((i["position"] for i in queued), default=1) - 1
             await asyncio.to_thread(self.store.queue_update, qid, state="queued", position=pos,
-                                    resume_of=item["run_id"], ended_at=None, outcome=None)
+                                    resume_of=item["run_id"], resume_mode="handoff" if item["run_id"] else None,
+                                    ended_at=None, outcome=None)
         self._wake.set()
 
     async def set_paused(self, paused: bool) -> None:
@@ -181,7 +186,9 @@ class Scheduler:
         state = "paused" if paused else ("running" if running else ("waiting" if queued else "idle"))
         online = self.task is not None and not self.task.done()
         return {"state": state, "paused": paused, "online": online, "last_tick": self.last_tick, "current": running, "queued": queued,
-                "history": [i for i in reversed(items) if i["state"] in ("done", "failed", "stopped", "removed")][:50],
+                "history": sorted((i for i in items if i["state"] in ("done", "failed", "stopped", "removed")),
+                                  key=lambda i: (i.get("ended_at") or i.get("added_at") or _EPOCH, i.get("id") or 0),
+                                  reverse=True),
                 "waiting_on": self.waiting_on if not running else None, "last_error": self.last_error,
                 "pause": self.pause_info(items) if paused else None}
 
@@ -194,7 +201,7 @@ class Scheduler:
         """After a restart the item that was running is queued again at the
         head, to resume its session."""
         for i in await asyncio.to_thread(self.store.queue_items, ("running",)):
-            await asyncio.to_thread(self.store.queue_update, i["id"], state="queued", resume_of=i["run_id"],
+            await asyncio.to_thread(self.store.queue_update, i["id"], state="queued", resume_of=i["run_id"], resume_mode="resume",
                                     outcome="the runner restarted during this item; it resumes")
 
     async def _loop(self) -> None:
@@ -254,15 +261,19 @@ class Scheduler:
             await self._finish(item, "failed", "the milestone or its work order is not in the current snapshot",
                                pause=True)
             return
-        resume_row = None
+        resume_row = handoff_row = None
         if item.get("resume_of"):
             r = await asyncio.to_thread(self.store.run, item["resume_of"])
             if r and r.get("session_id"):
-                resume_row = r
+                if item.get("resume_mode") == "handoff":
+                    handoff_row = r         # back in the queue: hand off to a new session
+                else:
+                    resume_row = r          # a lost run: its own session goes on
         try:
             run = await self.ex.start(mkey=item["mkey"], mid=m["mid"], sid=item["scope"],
                                       order_path=m["order_path"], note=item.get("note") or "",
-                                      resume_of=resume_row, auto_gate=bool(item["auto_gate"]),
+                                      resume_of=resume_row, handoff_of=handoff_row,
+                                      auto_gate=bool(item["auto_gate"]),
                                       model=item.get("model"), billing=item.get("billing"))
         except Exception as e:
             await self._finish(item, "failed", f"could not start: {e}", pause=True)
@@ -275,7 +286,8 @@ class Scheduler:
         if run is None:
             # Not in this process (a restart without recover, or a lost run).
             await asyncio.to_thread(self.store.queue_update, item["id"], state="queued",
-                                    resume_of=item.get("run_id"), outcome="its run is gone; it resumes")
+                                    resume_of=item.get("run_id"), resume_mode="resume",
+                                    outcome="its run is gone; it resumes")
             return
         marker = run.finished_marker
         if run.state in ("idle", "interrupted") and marker is not None:
@@ -289,7 +301,7 @@ class Scheduler:
         if run.state == "lost":
             # The runner stopped under it (a restart): resume its session.
             await asyncio.to_thread(self.store.queue_update, item["id"], state="queued", resume_of=run.id,
-                                    outcome=f"run {run.id} lost: {run.outcome}; it resumes")
+                                    resume_mode="resume", outcome=f"run {run.id} lost: {run.outcome}; it resumes")
             return
         if run.state == "stopped":
             await self._finish(item, "stopped", f"run {run.id} stopped by the operator before its end marker",

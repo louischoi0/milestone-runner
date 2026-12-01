@@ -35,6 +35,21 @@ log = logging.getLogger("runner.executor")
 STDERR_KEEP = 60
 RESUME_DEFAULT = ("Continue where you stopped: say in one line where you are (the stage, the last step done, "
                   "what is left), then go on.")
+# A job that came out of the queue and went back in does not go on in its old
+# session: that session writes a handoff (nothing changed, nothing run), and a
+# new session starts from the fixed prompt with the handoff attached.
+HANDOFF_PROMPT = (
+    "The operator has put this milestone back in the work queue. A new session will take the work over from "
+    "you; this session does no more work. Do not change any file, branch or state and do not start any "
+    "command that does: read only, and only where needed to make the handoff exact. Write the handoff for "
+    "the next session, as plain text: the milestone and the stage you were on; what has landed (stage ids "
+    "and commits on the work branch, what was merged or pushed); work in progress that is not committed "
+    "(files in the worktree, scratch and data directories, with paths); measurements and results so far and "
+    "where they are recorded; decisions made and why, including any adopted under auto gate; what stopped or "
+    "blocked the run and why; open questions for the operator; and the next steps, in order. Be complete and "
+    "specific; under 900 words. End the turn after the handoff.")
+HANDOFF_MAX_TURNS = 15
+HANDOFF_MAX_BUDGET_USD = 3.0
 ACTIVE_STATES = ("starting", "running", "waiting", "interrupted", "idle")
 
 # Model per run: only the Fable and Opus families, newest version. An alias is
@@ -58,7 +73,7 @@ MAX_AUTO_CONTINUES = 40
 @dataclass
 class Limits:
     max_turns: int = 300
-    max_budget_usd: float = 25.0
+    max_budget_usd: float = 30.0
     max_wall_s: int = 4 * 3600
 
 
@@ -87,6 +102,8 @@ class Run:
     started_at: datetime
     resumed_from: Optional[int] = None
     resume_session: Optional[str] = None
+    handoff_from: Optional[int] = None       # the run whose session writes the handoff
+    handoff_session: Optional[str] = None
     session_id: Optional[str] = None
     state: str = "starting"
     outcome: Optional[str] = None
@@ -305,7 +322,8 @@ class Executor:
     # -- start / control -----------------------------------------------------
 
     async def start(self, *, mkey: str, mid: str, sid: str, order_path: str, note: str = "",
-                    resume_of: Optional[dict] = None, auto_gate: bool = False,
+                    resume_of: Optional[dict] = None, handoff_of: Optional[dict] = None,
+                    auto_gate: bool = False,
                     model: Optional[str] = None, billing: Optional[str] = None) -> Run:
         model = check_model(model)
         billing = self.check_billing(billing)
@@ -324,11 +342,14 @@ class Executor:
         run = Run(id=run_id, auto_gate=auto_gate, billing=billing, model=model, mkey=mkey, mid=mid, sid=sid, order_path=order_path,
                   branch=branch, worktree=str(wt), prompt=prompt, started_at=datetime.now(timezone.utc),
                   resumed_from=resume_of["id"] if resume_of else None,
-                  resume_session=resume_of["session_id"] if resume_of else None)
+                  resume_session=resume_of["session_id"] if resume_of else None,
+                  handoff_from=handoff_of["id"] if handoff_of and not resume_of else None,
+                  handoff_session=handoff_of["session_id"] if handoff_of and not resume_of else None)
         run.commands = asyncio.Queue()
         await asyncio.to_thread(self.store.run_insert, {
             "id": run.id, "mkey": mkey, "sid": sid, "branch": branch, "worktree": str(wt), "prompt": prompt,
-            "session_id": run.resume_session, "resumed_from": run.resumed_from, "started_at": run.started_at,
+            "session_id": run.resume_session, "resumed_from": run.resumed_from or run.handoff_from,
+            "started_at": run.started_at,
             "state": run.state, "auto_gate": auto_gate})
         await asyncio.to_thread(self.store.run_set_model, run.id, model)
         self.runs[run.id] = run
@@ -447,7 +468,8 @@ class Executor:
 
     # -- the session ----------------------------------------------------------
 
-    def _options(self, run: Run):
+    def _options(self, run: Run, *, resume: Optional[str] = None, max_turns: Optional[int] = None,
+                 max_budget_usd: Optional[float] = None):
         from claude_agent_sdk import ClaudeAgentOptions
         env = {"RUNNER_RUN_ID": str(run.id), "GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never"}
         env.update(self._credential_env(run))
@@ -455,14 +477,58 @@ class Executor:
             cwd=run.worktree,
             permission_mode="default",
             can_use_tool=self._can_use_tool(run),
-            resume=run.resume_session,
+            resume=resume or run.resume_session,
             model=run.model,
-            max_turns=self.limits.max_turns,
-            max_budget_usd=self.limits.max_budget_usd,
+            max_turns=max_turns or self.limits.max_turns,
+            max_budget_usd=max_budget_usd or self.limits.max_budget_usd,
             cli_path=self.cli_path,
             env=env,
             stderr=lambda line: self._stderr(run, line),
         )
+
+    async def _take_handoff(self, run: Run) -> None:
+        """The old session (run.handoff_session) writes a handoff; the new
+        session's prompt carries it. A failed or empty handoff does not stop
+        the run: the new session is told to rebuild the state itself."""
+        from claude_agent_sdk import AssistantMessage, ClaudeSDKClient, ResultMessage, TextBlock
+        await self._emit(run, "operator", text=f"(handoff from run {run.handoff_from}, session "
+                                               f"{run.handoff_session})\n" + HANDOFF_PROMPT, auto=True)
+        texts: list[str] = []
+        error = None
+        try:
+            opts = self._options(run, resume=run.handoff_session, max_turns=HANDOFF_MAX_TURNS,
+                                 max_budget_usd=HANDOFF_MAX_BUDGET_USD)
+            async with ClaudeSDKClient(options=opts) as client:
+                await self._set(run, state="running")
+                await client.query(HANDOFF_PROMPT)
+                async for msg in client.receive_response():
+                    if isinstance(msg, AssistantMessage) and not msg.parent_tool_use_id:
+                        for b in msg.content:
+                            if isinstance(b, TextBlock) and b.text.strip():
+                                texts.append(b.text.strip())
+                    elif isinstance(msg, ResultMessage):
+                        await self._emit(run, "system", subtype="handoff",
+                                         data={"message": f"handoff written: {msg.num_turns} turn(s), "
+                                                          f"${(msg.total_cost_usd or 0):.2f}"})
+                        if msg.is_error:
+                            error = "; ".join(msg.errors or []) or msg.subtype
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            error = f"{type(e).__name__}: {e}"
+            log.warning("run %s: handoff from session %s failed: %s", run.id, run.handoff_session, error)
+        handoff = texts[-1] if texts else ""
+        if handoff:
+            await self._emit(run, "text", text=handoff)
+            run.prompt += (f"\n\nHANDOFF from the previous session of this milestone (run {run.handoff_from}). "
+                           "You are a new session taking its work over; the order, its Stage log and the work "
+                           "branch remain the record, and where they disagree with the handoff, they win.\n"
+                           "<handoff>\n" + handoff + "\n</handoff>")
+        else:
+            await self._emit(run, "error", text=f"handoff from run {run.handoff_from} not written: {error or 'empty'}")
+            run.prompt += (f"\n\nThe previous session of this milestone (run {run.handoff_from}) could not write a "
+                           "handoff. Before any work, rebuild where it stopped from the order's Stage log, the work "
+                           "branch's commits, the worktree's uncommitted files and the milestone's msync history.")
 
     def check_billing(self, billing: Optional[str]) -> str:
         """A valid billing mode, and for api, a usable server-side key now."""
@@ -591,6 +657,8 @@ class Executor:
         from claude_agent_sdk import ClaudeSDKClient
         deadline = time.monotonic() + self.limits.max_wall_s
         try:
+            if run.handoff_session:
+                await self._take_handoff(run)
             await self._emit(run, "operator", text=run.prompt, first=True)
             await self._record(run, "session-start", branch=run.branch, worktree=run.worktree,
                                note=f"runner run {run.id}" + (" (auto gate)" if run.auto_gate else "")
@@ -725,6 +793,6 @@ def default_cli_path() -> Optional[str]:
 def limits_from_env() -> Limits:
     return Limits(
         max_turns=int(os.environ.get("RUNNER_MAX_TURNS", "300")),
-        max_budget_usd=float(os.environ.get("RUNNER_MAX_BUDGET_USD", "25")),
+        max_budget_usd=float(os.environ.get("RUNNER_MAX_BUDGET_USD", "30")),
         max_wall_s=int(os.environ.get("RUNNER_MAX_WALL_S", str(4 * 3600))),
     )

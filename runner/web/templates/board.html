@@ -112,11 +112,11 @@
 <section class="panel" id="queue-left">
   <div class="sched-head"><h2>Out of the queue</h2>
     <span class="muted small">latest result per milestone job; a job queued again leaves this list</span>
-    <a class="more" href="/queue">History →</a></div>
+    <a class="more" href="/queue#history">History →</a></div>
   <div class="split three">
     {% for g, label, empty in [('done', 'Done', 'None finished.'), ('pending', 'Pending — waiting for you', 'Nothing pending.'), ('removed', 'Removed', 'None removed.')] %}
     <div>
-      <h3><span class="pill {{ 'q-done' if g == 'done' else ('q-failed' if g == 'pending' else 'q-removed') }}">{{ label }}</span> <span class="count">{{ left[g]|length }}</span></h3>
+      <h3><span class="pill {{ 'q-done' if g == 'done' else ('q-failed' if g == 'pending' else 'q-removed') }}">{{ label }}</span> <span class="count">{{ left.total[g] if left.total is defined else left[g]|length }}</span></h3>
       {% if left[g] %}<ul class="list compact">{% for i in left[g] %}{{ left_item(i) }}{% endfor %}</ul>
       {% else %}<p class="muted">{{ empty }}</p>{% endif %}
     </div>

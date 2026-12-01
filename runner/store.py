@@ -86,6 +86,10 @@ ADDED_COLUMNS = [
     ("run", "model_used", "varchar(16) NULL"),    # the model the session reported at its start
     ("queue_item", "model", "varchar(16) NULL"),
     ("queue_item", "billing", "varchar(16) NULL"),   # subscription | api; NULL = subscription
+    # How a queued item with resume_of continues: "handoff" (it left the
+    # queue and came back: the old session writes a handoff, a new session
+    # takes it over) or NULL / "resume" (a lost run: its session is resumed).
+    ("queue_item", "resume_mode", "varchar(16) NULL"),
 ]
 SNAPSHOT_TABLES = ("milestone", "stage", "item", "issue", "text_chunk")
 
@@ -610,7 +614,7 @@ class Store:
 
     def queue_update(self, qid: int, **f) -> None:
         nul = lambda v: (kwp.T_INT64, 0, None) if v is None else p_int(v)
-        enc = {"model": p_text, "billing": p_text, "note": lambda v: p_text(fit(v or "", 3000)), "auto_gate": p_bool,
+        enc = {"model": p_text, "billing": p_text, "resume_mode": p_text, "note": lambda v: p_text(fit(v or "", 3000)), "auto_gate": p_bool,
                "state": p_text, "position": p_int, "run_id": nul, "resume_of": nul, "started_at": p_ts,
                "ended_at": p_ts, "outcome": lambda v: p_text(None if v is None else fit(v, 700))}
         cols = [k for k in f if k in enc]

@@ -79,7 +79,7 @@
 <p class="muted">Nothing queued.</p>
 {% endif %}
 
-<h2>History</h2>
+<h2 id="history">History{% if s.history %} <span class="count">{{ s.history|length }}</span>{% endif %}</h2>
 {% if s.history %}
 <ul class="list compact">
   {% for i in s.history %}

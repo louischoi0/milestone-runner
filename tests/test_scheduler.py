@@ -49,8 +49,8 @@ class FakeExecutor:
             raise ValueError("billing not available")
         return mode
 
-    async def start(self, *, mkey, mid, sid, order_path, note="", resume_of=None, auto_gate=False, model=None,
-                    billing=None):
+    async def start(self, *, mkey, mid, sid, order_path, note="", resume_of=None, handoff_of=None,
+                    auto_gate=False, model=None, billing=None):
         self.n += 1
         self.billings.append(billing)
         r = FakeRun(10_000 + self.n, mkey, sid, auto_gate)
@@ -127,6 +127,7 @@ def test_one_flow_in_order_pause_on_failure_and_wait_for_go_ahead():
         await sc.requeue(failed["id"])
         q = sc.status()["queued"]
         assert q[0]["mkey"] == "QB" and q[0]["resume_of"] == rb.id
+        assert q[0]["resume_mode"] == "handoff"          # back in the queue: a new session takes a handoff
         await sc.remove(q[0]["id"])
         assert all(i["mkey"] != "QB" for i in sc.status()["queued"])
         del c
