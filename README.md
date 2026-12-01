@@ -43,6 +43,9 @@ Environment: `RUNNER_DATA_DIR` (default `~/bench-runs/orchestration/runtime`),
 
 ## Work queues and workers
 
+Specification (processes, queue rules, the worker protocol, tokens, set-up of
+the other server): [`docs/work-queues-and-workers.md`](docs/work-queues-and-workers.md).
+
 There are two work queues. The **main process** (`runner serve`) exists once,
 on the main server: the web page, the store, the queues' state. It starts no
 Claude Code session. Each queue has a **worker process** (`runner worker`):

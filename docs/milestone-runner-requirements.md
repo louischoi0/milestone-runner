@@ -250,6 +250,7 @@ queued ─▶ wait:open-word ─▶ planning ─▶ stage[k]:running ─▶ stag
 ## 7. Two work queues and worker processes (2026-12-01)
 
 Supersedes F3 and N2 where they say "one": the unit is now a queue.
+The specification as built is `docs/work-queues-and-workers.md`.
 
 ### 7.1 Decisions of the operator
 
