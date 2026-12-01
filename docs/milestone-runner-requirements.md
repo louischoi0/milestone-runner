@@ -244,3 +244,76 @@ queued ─▶ wait:open-word ─▶ planning ─▶ stage[k]:running ─▶ stag
 | Q7 | Budget per run and per month? | set after R1 measures a real stage |
 | Q8 | Do exploratory orders (`CH`, `EI`, `EJ`, `EK`) enter the queue, or only orders with build stages? | they enter; they stop at their first operator item |
 | Q9 | During a measuring milestone close, does the store's kdbs server keep running (quiet but alive) or stop? | stop it; buffer events in memory and flush after |
+
+---
+
+## 7. Two work queues and worker processes (2026-12-01)
+
+Supersedes F3 and N2 where they say "one": the unit is now a queue.
+
+### 7.1 Decisions of the operator
+
+| id | decision |
+|---|---|
+| D1 | The main process exists once, on the main server only. |
+| D2 | The queue's scheduler runs as a worker on the main server and on another server at the same time. |
+| D3 | A worker is its own process, on the main server too. |
+| D4 | The web page has a dropdown, queue 0 or queue 1, chosen before the queue button. The default is queue 0, the main server's scheduler. |
+| D5 | The queues are independent: one queue never blocks the other's work. |
+| D6 | The form: the dropdown also applies to Go ahead; "Queue again" returns an item to its own queue; an item can be queued while its queue's worker is offline; a job is in one queue at a time. |
+| D7 | Landing on `dev` from two queues: continuity of the work comes first; the policy is relaxed towards a separate merge gate. Direction only, the design is §7.4. |
+
+### 7.2 What changes in §2
+
+| id | now reads |
+|---|---|
+| F3 | One milestone at a time **per queue**. A queue's next milestone does not start until its current one is closed, paused or abandoned; the other queue is not held. |
+| N2 | One host, one active scheduler run: each queue's worker is on its own host, so a measuring milestone close still has a quiet host. |
+| N1a | Only the main process reads and writes the kdbs store. A worker reaches main over HTTP and holds no store connection. |
+| N5 | A worker shows a token of its queue, good for `/api/worker/` only; a session's `msync` shows a token derived from it, good for the milestone status API only. Neither is the web page's API key. |
+
+### 7.3 Architecture as built [CLA's design, built]
+
+```
+ main server                                   other server
+ ┌──────────────────────────────────────┐      ┌───────────────────────────┐
+ │ main (runner serve)                  │      │                           │
+ │  web, sync, store, queue state, hub  │◀─────┤ worker, queue 1           │
+ │        ▲                             │ HTTP │  flow + executor + claude │
+ │        │ HTTP (loopback)             │ (TCP)│  ckdbs clone, worktrees   │
+ │ worker, queue 0                      │      └───────────────────────────┘
+ │  flow + executor + claude            │
+ └──────────────────────────────────────┘
+```
+
+- The connection is always opened by the worker (poll, ordered writes, queue
+  calls); main opens none. A worker needs no listening port.
+- `claim` in main is the only step that takes an item, under that queue's lock.
+- Run, event and approval ids are issued by main only.
+- A restart of main ends no session: workers keep their writes and send them
+  when main is back; main rebuilds its view of a run from the store.
+- A restart of a worker ends its queue's session; main marks it `lost` when
+  the worker reports again, and that queue resumes it on the same host.
+- A worker whose code differs from main's is refused (the tool policy is
+  judged in the worker).
+
+### 7.4 Merge gate for parallel landing [CLA's proposal, not built]
+
+Today a run merges its work branch into `dev` and pushes `dev` itself (F4a).
+With two queues the second push is rejected and the session has to merge
+`origin/dev` and re-run its gates inside its own run. Proposal:
+
+- A milestone run ends at "work branch `wf-<id>` complete, its own gates
+  green, branch pushed". It does not merge into `dev`. The queue goes on to
+  its next milestone at once (continuity, D7).
+- Main keeps a **landing queue**: one entry per finished work branch, in the
+  order the runs finished. One landing at a time, whatever the queue.
+- The **merge gate** is its own run: merge `origin/dev` into the branch,
+  build, run the suite on the merged tree, then `--no-ff` into `dev` and
+  push. A red gate does not pause either work queue; it posts an inbox item
+  for that milestone.
+- Open: on which host the merge gate runs (a third worker role, or whichever
+  worker is idle); whether a later milestone may be cut from an unlanded
+  branch; whether the close measurement is the milestone run's or the gate's;
+  the matching change to ckdbs `docs/rules/rule-dev-branch.md`, which is the
+  operator's.

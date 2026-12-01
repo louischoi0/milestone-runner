@@ -11,12 +11,13 @@ import logging
 import os
 import threading
 import time
+from datetime import datetime, timezone
 from collections import defaultdict, deque
 from pathlib import Path
 from typing import Optional
 
 from fastapi import Body, FastAPI, Form, HTTPException, Request
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
@@ -25,7 +26,9 @@ from ..parser import NOT_CLOSED, STATUSES
 from ..store import Store, StoreError
 from ..sync import Syncer
 from ..executor import ACTIVE_STATES, ALL_STAGES, MODEL_ALIASES, Executor, check_model
-from ..scheduler import Scheduler
+from ..scheduler import QueueSet, Scheduler, queue_label
+from ..hub import Refused
+from .. import wire
 from ..overview import overview as overview_of
 from ..msstate import EventError, MsState
 
@@ -37,6 +40,7 @@ SYNC_COOLDOWN_S = 30                             # between forced syncs
 CSP = ("default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; "
        "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; "
        "object-src 'none'")
+_EPOCH = datetime.min.replace(tzinfo=timezone.utc)
 ISSUE_TYPES = ("gap", "item", "parse", "store", "review", "gate")
 QUEUE_LEFT_MAX = 5     # newest items per group on the board; /queue lists all
 CLOSED_GROUPS = ("closed", "closed-narrow", "closed-paper", "abandoned")
@@ -64,6 +68,41 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
     ms = MsState(store)
     if executor is not None:
         executor.ms = ms
+    # With worker processes the executor is the hub (hub.py): it starts no
+    # session itself, and the queues' flows run in the workers.
+    is_hub = hasattr(executor, "poll")
+    if isinstance(scheduler, Scheduler):
+        scheduler = QueueSet([scheduler])
+    n_queues = len(scheduler) if isinstance(scheduler, QueueSet) else (len(executor.links) if is_hub else 1)
+    labels = [queue_label(q, list(cfg.queue_labels)) for q in range(n_queues)]
+
+    def scheds() -> Optional[list]:
+        """Every queue's status, queue 0 first (None without a scheduler)."""
+        if scheduler is None:
+            return None
+        st = scheduler.status()
+        qs = st["queues"] if "queues" in st else [st]
+        for n, s in enumerate(qs):
+            s.setdefault("queue", n)
+            s.setdefault("label", labels[n] if n < len(labels) else queue_label(n))
+            s.setdefault("worker", None)
+            s.setdefault("pause", None)
+        return qs
+
+    def queue_choices(qs: Optional[list] = None) -> list:
+        """The queue dropdown: queue 0 (the main server's) first and selected."""
+        qs = qs if qs is not None else (scheds() or [])
+        online = {s["queue"]: s.get("online") for s in qs}
+        return [{"n": q, "label": labels[q], "online": online.get(q, True)} for q in range(n_queues)]
+
+    def parse_queue(value) -> int:
+        try:
+            q = int(str(value).strip() or "0")
+        except ValueError:
+            raise HTTPException(400, f"queue must be a number 0..{n_queues - 1}")
+        if not 0 <= q < n_queues:
+            raise HTTPException(400, f"no queue {q}; the queues are 0..{n_queues - 1}")
+        return q
 
     def short(sha):
         return (sha or "")[:9]
@@ -85,7 +124,34 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
         # Every request arrives from cloudflared on loopback; Cloudflare names the client.
         return request.headers.get("cf-connecting-ip") or (request.client.host if request.client else "?")
 
+    # Workers and their sessions are not operators: a worker's token opens
+    # /api/worker/ only, and the token derived from it for a session's msync
+    # opens the milestone status API only. Neither opens a page.
+    worker_tokens = {q: tok for q, tok in cfg.worker_tokens.items()
+                     if len(tok) >= 24 and tok != cfg.api_key and 0 <= q < n_queues}
+    msync_tokens = [wire.msync_token(tok) for tok in worker_tokens.values()]
+
+    def worker_queue(request: Request) -> Optional[int]:
+        tok = (request.headers.get(wire.TOKEN_HEADER) or "").encode()
+        if not tok:
+            return None
+        found = None
+        for q, good in worker_tokens.items():
+            if hmac.compare_digest(tok, good.encode()):
+                found = q
+        return found
+
+    def msync_ok(request: Request) -> bool:
+        tok = (request.headers.get(wire.MSYNC_HEADER) or "").encode()
+        path = request.url.path
+        if not tok or not (path.startswith("/api/ms/") or path == "/api/ms" or
+                           (path == "/api/queue" and request.method == "GET")):
+            return False
+        return any([hmac.compare_digest(tok, good.encode()) for good in msync_tokens])
+
     def authorised(request: Request) -> bool:
+        if msync_ok(request):
+            return True
         if not cfg.api_key:
             return True
         key = request.headers.get("x-api-key")
@@ -138,7 +204,14 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
             if why:
                 log.warning("refused %s %s: %s", request.method, path, why)
                 return JSONResponse({"error": f"cross-origin request refused ({why})"}, status_code=403)
-        if not public and not authorised(request):
+        if path.startswith("/api/worker/"):
+            q = worker_queue(request)
+            if q is None:
+                resp = JSONResponse({"error": "missing or wrong worker token"}, status_code=401)
+            else:
+                request.state.queue = q
+                resp = await call_next(request)
+        elif not public and not authorised(request):
             if path.startswith("/api/") or path == "/events" or \
                     request.headers.get("accept", "").startswith("application/json"):
                 resp = JSONResponse({"error": "missing or wrong X-API-Key"}, status_code=401)
@@ -224,14 +297,15 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
 
     # -- W1 board ----------------------------------------------------------
 
-    def queue_left(sched: Optional[dict]) -> Optional[dict]:
+    def queue_left(qs: Optional[list]) -> Optional[dict]:
         """Milestones that went through the queue and came out of it: the
         latest finished item per (milestone, scope), unless that job is in the
         queue again. done -> finished; failed/stopped -> pending, waiting for
         the operator; removed -> taken out by the operator."""
-        if not sched:
+        if not qs:
             return None
-        inq = {(i["mkey"], i.get("scope")) for i in sched["queued"] + ([sched["current"]] if sched["current"] else [])}
+        inq = {(i["mkey"], i.get("scope")) for s in qs
+               for i in s["queued"] + ([s["current"]] if s["current"] else [])}
         rows = store.queue_items(("done", "failed", "stopped", "removed"))
         rows.sort(key=lambda i: i["ended_at"] or i["added_at"], reverse=True)
         seen: set = set()
@@ -266,14 +340,18 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
             groups.setdefault(m["eff_status"], []).append(m)
         waiting = sum(1 for m in ms if m["eff_status"] in NOT_CLOSED and m["open_items"])
         act = executor.active_runs() if executor else []
-        sched = scheduler.status() if scheduler else None
-        # mkey -> its place in the work queue ("queued" items numbered in order)
+        qs = scheds()
+        # mkey -> its place in its work queue ("queued" items numbered in order)
         qtag: dict[str, str] = {}
-        if sched:
-            if sched["current"]:
-                qtag[sched["current"]["mkey"]] = "running"
-            for n, i in enumerate(sched["queued"], start=1):
-                qtag.setdefault(i["mkey"], f"#{n}")
+        for s in qs or []:
+            where = "" if s["queue"] == 0 else f" · queue {s['queue']}"
+            if s["current"]:
+                qtag[s["current"]["mkey"]] = "running"
+            for n, i in enumerate(s["queued"], start=1):
+                qtag.setdefault(i["mkey"], f"#{n}{where}")
+        sched_runs = {s["current"]["run_id"] for s in qs or [] if s["current"] and s["current"].get("run_id")}
+        for s in qs or []:      # each queue's panel lists the sessions of its own worker
+            s["runs"] = [r for r in act if getattr(r, "queue", 0) == s["queue"]]
         live_keys = {r.mkey for r in act}
         try:
             ext = [x for x in store.ms_sessions() if x["source"] == "session"]
@@ -281,12 +359,13 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
             ext = []
         live_keys |= {x["mkey"] for x in ext}
         titles = {m["key"]: m["title"] for m in ms}
-        left = queue_left(sched)
+        left = queue_left(qs)
         return page(request, "board.html", {
             "snap": snap, "groups": groups, "closed_groups": CLOSED_GROUPS,
             "total": len(ms), "waiting": waiting,
             "not_closed": sum(1 for m in ms if m["eff_status"] in NOT_CLOSED),
-            "active": act, "sched": sched, "qtag": qtag, "live_keys": live_keys, "titles": titles, "ext_sessions": ext,
+            "active": act, "scheds": qs, "sched_runs": sched_runs, "qtag": qtag, "live_keys": live_keys,
+            "titles": titles, "ext_sessions": ext,
             "left": left,
         })
 
@@ -339,7 +418,7 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
             "problems": [i for i in issues if i["type"] == "parse"], "gaps": gaps,
             "runs": runs, "active": active, "next_stage": nxt, "can_run": executor is not None,
             "state": state, "overview": order_overview(snap["commit"], m["order_path"]),
-            "queued": queued, "can_queue": scheduler is not None,
+            "queued": queued, "can_queue": scheduler is not None, "queues": queue_choices(),
             "api_billing": bool(executor and executor.apikey and executor.apikey.status()["available"]),
         })
 
@@ -389,8 +468,10 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
     @app.post("/m/{key}/run")
     async def go_ahead(request: Request, key: str, sid: str = Form(..., max_length=32),
                        note: str = Form("", max_length=4000), auto_gate: str = Form("off"),
-                       model: str = Form("", max_length=64), billing: str = Form("subscription", max_length=16)):
+                       model: str = Form("", max_length=64), billing: str = Form("subscription", max_length=16),
+                       queue: str = Form("0", max_length=4)):
         ex = need_executor()
+        qn = parse_queue(queue)
         snap = snapshot()
         m = await asyncio.to_thread(store.milestone, snap["id"], key)
         if m is None or not m["order_path"]:
@@ -400,14 +481,14 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
             raise HTTPException(400, f"{sid} is not a stage of {key}")
         try:
             run = await ex.start(mkey=key, mid=m["mid"], sid=sid, order_path=m["order_path"], note=note,
-                                 auto_gate=auto_gate == "on", model=model, billing=billing)
+                                 auto_gate=auto_gate == "on", model=model, billing=billing, queue=qn)
         except ValueError as e:
             raise HTTPException(400, str(e))
         except RuntimeError as e:
             raise HTTPException(409, str(e))
         return RedirectResponse(f"/runs/{run.id}", status_code=303)
 
-    def need_scheduler() -> Scheduler:
+    def need_scheduler() -> QueueSet:
         if scheduler is None:
             raise HTTPException(409, "this process has no scheduler")
         return scheduler
@@ -415,8 +496,10 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
     @app.post("/m/{key}/queue")
     async def into_queue(key: str, sid: str = Form(..., max_length=32), note: str = Form("", max_length=4000),
                          auto_gate: str = Form("off"), model: str = Form("", max_length=64),
-                         billing: str = Form("subscription", max_length=16)):
+                         billing: str = Form("subscription", max_length=16),
+                         queue: str = Form("0", max_length=4)):
         sc = need_scheduler()
+        qn = parse_queue(queue)
         snap = snapshot()
         m = await asyncio.to_thread(store.milestone, snap["id"], key)
         if m is None or not m["order_path"]:
@@ -429,33 +512,48 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
         except ValueError as e:
             raise HTTPException(400, str(e))
         try:
-            await sc.enqueue(mkey=key, mid=m["mid"], scope=sid, auto_gate=auto_gate == "on", note=note,
-                             model=model, billing=billing)
+            await sc.enqueue(queue=qn, mkey=key, mid=m["mid"], scope=sid, auto_gate=auto_gate == "on",
+                             note=note, model=model, billing=billing)
         except ValueError as e:
             raise HTTPException(409 if "already" in str(e) else 400, str(e))
-        return RedirectResponse("/queue", status_code=303)
+        return RedirectResponse(f"/queue#queue-{qn}", status_code=303)
 
     @app.get("/queue", response_class=HTMLResponse)
     def queue_page(request: Request):
-        sc = need_scheduler()
+        need_scheduler()
         try:
             snap = store.latest()
         except StoreError:
             snap = None
-        st = sc.status()
+        qs = scheds()
         titles = {}
         if snap:
             titles = {m["key"]: m["title"] for m in store.milestones(snap["id"])}
-        cur_run = executor.runs.get(st["current"]["run_id"]) if st["current"] and executor else None
-        return page(request, "queue.html", {"snap": snap, "s": st, "titles": titles, "cur_run": cur_run,
+        for s in qs:
+            cur = s["current"]
+            s["cur_run"] = executor.runs.get(cur["run_id"]) if cur and cur.get("run_id") and executor else None
+        history = sorted((dict(i, queue=s["queue"]) for s in qs for i in s["history"]),
+                         key=lambda i: (i.get("ended_at") or i.get("added_at") or _EPOCH, i.get("id") or 0),
+                         reverse=True)
+        return page(request, "queue.html", {"snap": snap, "scheds": qs, "history": history, "titles": titles,
                                              "api_billing": bool(executor and executor.apikey and executor.apikey.status()["available"])})
 
     @app.get("/api/queue")
     def api_queue():
-        st = need_scheduler().status()
-        conv = lambda d: d and {k: (v.isoformat() if hasattr(v, "isoformat") else v) for k, v in d.items()}
-        return {**st, "last_tick": st["last_tick"] and st["last_tick"].isoformat(), "current": conv(st["current"]), "queued": [conv(i) for i in st["queued"]],
-                "history": [conv(i) for i in st["history"]]}
+        need_scheduler()
+        conv = lambda d: d and {k: (v.isoformat() if hasattr(v, "isoformat") else v) for k, v in d.items()
+                                if k != "cur_run"}
+
+        def one(st: dict) -> dict:
+            pause = st.get("pause") and {**st["pause"], "at": conv({"at": st["pause"].get("at")})["at"],
+                                         "item": conv(st["pause"].get("item"))}
+            return {**st, "last_tick": st["last_tick"] and st["last_tick"].isoformat(),
+                    "current": conv(st["current"]), "queued": [conv(i) for i in st["queued"]],
+                    "history": [conv(i) for i in st["history"]], "pause": pause}
+
+        qs = [one(s) for s in scheds()]
+        # Queue 0's fields stay at the top level (msync ping, older scripts).
+        return {**qs[0], "queues": qs}
 
     @app.post("/api/queue/{qid}/move")
     async def api_queue_move(qid: int, body: dict = Body(...)):
@@ -485,7 +583,8 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
 
     @app.post("/api/scheduler")
     async def api_scheduler(body: dict = Body(...)):
-        await need_scheduler().set_paused(bool(body.get("paused")))
+        """Pause or resume one queue (`queue`, default 0); the others go on."""
+        await need_scheduler().set_paused(bool(body.get("paused")), queue=parse_queue(body.get("queue", 0)))
         return {"ok": True}
 
     @app.post("/api/queue/{qid}/edit")
@@ -586,6 +685,13 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
         r = run_row(run_id)
         return {k: (v.isoformat() if hasattr(v, "isoformat") else v) for k, v in r.items()}
 
+    async def command(coro) -> None:
+        """A command to a run; its worker being offline is a 409."""
+        try:
+            await coro
+        except RuntimeError as e:
+            raise HTTPException(409, str(e))
+
     def live_or_409(run_id: int):
         lv = live(run_id)
         if lv is None or lv.state not in ACTIVE_STATES:
@@ -597,22 +703,22 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
         text = str(body.get("text", "")).strip()
         if not text or len(text) > 20000:
             raise HTTPException(400, "text is required (at most 20000 characters)")
-        await need_executor().send(live_or_409(run_id), text)
+        await command(need_executor().send(live_or_409(run_id), text))
         return {"ok": True}
 
     @app.post("/api/runs/{run_id}/interrupt")
     async def api_interrupt(run_id: int):
-        await need_executor().interrupt(live_or_409(run_id))
+        await command(need_executor().interrupt(live_or_409(run_id)))
         return {"ok": True}
 
     @app.post("/api/runs/{run_id}/auto-gate")
     async def api_auto_gate(run_id: int, body: dict = Body(...)):
-        await need_executor().set_auto_gate(live_or_409(run_id), bool(body.get("on")))
+        await command(need_executor().set_auto_gate(live_or_409(run_id), bool(body.get("on"))))
         return {"ok": True}
 
     @app.post("/api/runs/{run_id}/stop")
     async def api_stop(run_id: int):
-        await need_executor().stop(live_or_409(run_id))
+        await command(need_executor().stop(live_or_409(run_id)))
         return {"ok": True}
 
     @app.post("/api/runs/{run_id}/approvals/{aid}")
@@ -622,6 +728,8 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
                                    str(body.get("note", ""))[:1000])
         except KeyError as e:
             raise HTTPException(404, str(e))
+        except RuntimeError as e:
+            raise HTTPException(409, str(e))
         return {"ok": True}
 
     @app.post("/api/runs/{run_id}/resume")
@@ -762,6 +870,38 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
         return StreamingResponse(gen(), media_type="text/event-stream",
                                  headers={"Cache-Control": "no-store"})
 
+    # -- workers (hub.py): each queue's worker process comes to main ---------
+
+    if is_hub:
+        async def worker_call(request: Request, fn) -> Response:
+            try:
+                body = wire.loads(await request.body() or b"{}")
+            except ValueError:
+                raise HTTPException(400, "the body is not JSON")
+            if not isinstance(body, dict):
+                raise HTTPException(400, "the body is not an object")
+            try:
+                out = await fn(request.state.queue, body)
+            except Refused as e:
+                raise HTTPException(409, str(e))
+            except StoreError as e:
+                raise HTTPException(503, f"store unavailable: {e}")
+            except (KeyError, ValueError, TypeError) as e:
+                raise HTTPException(400, f"{type(e).__name__}: {e}")
+            return Response(wire.dumps(out or {}), media_type="application/json")
+
+        @app.post("/api/worker/poll")
+        async def worker_poll(request: Request):
+            return await worker_call(request, executor.poll)
+
+        @app.post("/api/worker/ops")
+        async def worker_ops(request: Request):
+            return await worker_call(request, executor.apply)
+
+        @app.post("/api/worker/rpc")
+        async def worker_rpc(request: Request):
+            return await worker_call(request, lambda q, b: executor.rpc(q, str(b.get("m")), b.get("a") or {}))
+
     if executor is not None:
         @app.on_event("startup")
         async def _recover_runs():
@@ -769,13 +909,14 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
                 await asyncio.to_thread(executor.recover)
             except Exception:
                 pass
-            if scheduler is not None and start_sync:
+            # One process (no workers): the queues' flows run here.
+            if scheduler is not None and start_sync and not is_hub and hasattr(scheduler, "start"):
                 scheduler.start()
 
         @app.on_event("shutdown")
         async def _stop_runs():
-            if scheduler is not None and scheduler.task is not None:
-                scheduler.task.cancel()
+            for task in getattr(scheduler, "tasks", None) or []:
+                task.cancel()
             await executor.shutdown()
 
     if syncer is not None and start_sync:

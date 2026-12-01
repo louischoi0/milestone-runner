@@ -379,3 +379,56 @@ def test_milestone_page_offers_edit_and_dequeue_for_a_queued_item_not_go_ahead()
     items.clear()
     assert "Go ahead</button>" in c.get("/m/ZZ").text
     assert "Dequeue" in c.get("/static/mqueue.js").text and "/api/queue/" in c.get("/static/mqueue.js").text
+
+
+def test_board_and_queue_page_show_each_queue_with_its_own_pause():
+    """Two queues: a panel each, the paused one with its own resume button,
+    each run under the queue whose worker runs it."""
+    from types import SimpleNamespace
+
+    at = datetime(2026, 12, 1, 3, 0, 0, tzinfo=timezone.utc)
+
+    class Sched:
+        def status(self):
+            base = {"last_tick": None, "history": [], "waiting_on": None, "last_error": None}
+            return {"queues": [
+                {**base, "queue": 0, "label": "main server", "worker": "pc", "state": "running", "paused": False,
+                 "online": True, "current": {"id": 7, "mkey": "ZZ", "run_id": 2, "scope": "ALL", "auto_gate": False},
+                 "queued": [{"id": 8, "mkey": "YY", "scope": "ALL", "auto_gate": True, "added_at": at}], "pause": None},
+                {**base, "queue": 1, "label": "server 1", "worker": None, "state": "paused", "paused": True,
+                 "online": False, "current": None, "last_error": "no worker has connected for this queue",
+                 "queued": [{"id": 9, "mkey": "XX", "scope": "XX-S1", "auto_gate": False, "resume_of": None,
+                             "added_at": at}],
+                 "pause": {"at": at, "by": "operator", "item": None}}]}
+
+    class Store2(FakeStore):
+        def milestones(self, snap):
+            base = FakeStore().milestones(snap)[0]
+            return [dict(base, key=k, mid=k, title=k) for k in ("ZZ", "YY", "XX", "WW")]
+
+    runs = {1: SimpleNamespace(mkey="WW", id=1, sid="ALL", state="running", auto_gate=False, model=None,
+                               model_used=None, queue=1, finished_marker=None),
+            2: SimpleNamespace(mkey="ZZ", id=2, sid="ALL", state="idle", auto_gate=False, model="opus",
+                               model_used=None, queue=0, finished_marker=None)}
+    ex = SimpleNamespace(active_runs=lambda: list(runs.values()), runs=runs, apikey=None)
+    cfg = dataclasses.replace(config_mod.load(), api_key=None, web_host="127.0.0.1")
+    c = TestClient(create_app(cfg, Store2(), None, start_sync=False, executor=ex, scheduler=Sched()))
+    html = c.get("/").text
+    p0 = html.split('id="scheduler"')[1].split("</section>")[0]
+    p1 = html.split('id="scheduler-1"')[1].split("</section>")[0]
+    assert "Queue 0" in p0 and "main server" in p0 and "online" in p0 and "pause-banner" not in p0
+    assert "ZZ" in p0.split("In progress")[1] and "WW" not in p0             # queue 0's session only
+    assert "Queue 1" in p1 and "offline" in p1 and 'id="pause-banner-1"' in p1 and 'data-queue="1"' in p1
+    assert "WW" in p1.split("In progress")[1].split("<h3>Queue")[0]          # the Go ahead run on queue 1's worker
+    assert 'id="sched-resume-1"' in p1 and "paused by the operator" in p1
+    card = lambda k: html.split(f'data-key="{k}"')[1].split("</a>")[0]
+    assert "queued #1" in card("YY") and "queued #1 · queue 1" in card("XX")
+    js = c.get("/static/board.js").text
+    assert "queue: queue" in js and "confirm(" not in js                     # the resume names its queue
+    page = c.get("/queue").text
+    q0 = page.split('id="queue-0"')[1].split("</section>")[0]
+    q1 = page.split('id="queue-1"')[1].split("</section>")[0]
+    assert 'data-sched="pause"' in q0 and "waiting for you" in q0 and "YY" in q0 and "XX" not in q0
+    assert 'data-sched="resume"' in q1 and "worker is offline" in q1 and "XX" in q1
+    j = c.get("/api/queue").json()
+    assert [q["queue"] for q in j["queues"]] == [0, 1] and j["state"] == "running"   # queue 0 stays at the top level

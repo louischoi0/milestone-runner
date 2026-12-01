@@ -154,10 +154,10 @@
   {% endif %}
   {% set qd = queued|selectattr('state', 'equalto', 'queued')|first %}
   {% for q in queued if q.state != 'queued' %}
-    <p class="banner muted-banner">From the <a href="/queue">queue</a>: {{ 'whole milestone' if q.scope == 'ALL' else q.scope }} · {{ q.state }}{% if q.auto_gate %} · auto gate{% endif %} · model {{ q.model or 'default' }}</p>
+    <p class="banner muted-banner">From <a href="/queue#queue-{{ q.queue|default(0) }}">queue {{ q.queue|default(0) }}</a>: {{ 'whole milestone' if q.scope == 'ALL' else q.scope }} · {{ q.state }}{% if q.auto_gate %} · auto gate{% endif %} · model {{ q.model or 'default' }}</p>
   {% endfor %}
   {% if qd %}
-  <p class="banner muted-banner">In the <a href="/queue">queue</a>, waiting its turn: {{ 'whole milestone' if qd.scope == 'ALL' else qd.scope }}{% if qd.auto_gate %} · auto gate{% endif %} · model {{ qd.model or 'default' }}.
+  <p class="banner muted-banner">In <a href="/queue#queue-{{ qd.queue|default(0) }}">queue {{ qd.queue|default(0) }}</a>, waiting its turn: {{ 'whole milestone' if qd.scope == 'ALL' else qd.scope }}{% if qd.auto_gate %} · auto gate{% endif %} · model {{ qd.model or 'default' }}.
      Change its settings or take it out of the queue below.</p>
   <form class="edit-form go-form" data-id="{{ qd.id }}">
     <label>Model
@@ -191,6 +191,11 @@
         {% for s in stages %}<option value="{{ s.sid }}">Stage {{ s.sid }}{{ ' (landed)' if s.landed }} — {{ s.title[:60] }}</option>{% endfor %}
       </select>
     </label>
+    <label>Queue <span class="muted">(which server runs it)</span>
+      <select name="queue" id="queue-select">
+        {% for q in queues %}<option value="{{ q.n }}" {{ 'selected' if q.n == 0 }}>Queue {{ q.n }} — {{ q.label }}{{ '' if q.online else ' (worker offline)' }}</option>{% endfor %}
+      </select>
+    </label>
     <label>Model
       <select name="model">
         <option value="">Claude Opus 5.5 (fallback)</option>
@@ -213,7 +218,8 @@
       {% if can_queue %}<button type="submit" formaction="/m/{{ m.key }}/queue">Into queue</button>{% endif %}
     </div>
     <p class="hint">Works in <code>worktrees/wf-{{ m.mid|lower }}</code> on <code>wf-{{ m.mid|lower }}</code>, cut from origin/dev.
-      <b>Go ahead</b> starts now; <b>Into queue</b> waits its turn in the scheduler.</p>
+      <b>Go ahead</b> starts now on the chosen queue's server; <b>Into queue</b> waits its turn in that queue.
+      Queue 0 is the main server's.</p>
   </form>
   {% endif %}
   {% if runs %}

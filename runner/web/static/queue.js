@@ -1,4 +1,4 @@
-// Queue page: scheduler pause/resume and per-item actions.
+// Queue page: per-queue scheduler pause/resume and per-item actions.
 (function () {
   function post(url, body) {
     return fetch(url, {method: 'POST', credentials: 'same-origin', headers: {'Content-Type': 'application/json'},
@@ -6,9 +6,13 @@
         return r.json().then(function (j) { if (!r.ok) { alert(j.error || r.status); throw j; } return j; });
       });
   }
-  var pause = document.getElementById('pause'), resume = document.getElementById('resume');
-  if (pause) pause.onclick = function () { post('/api/scheduler', {paused: true}).then(function () { location.reload(); }); };
-  if (resume) resume.onclick = function () { post('/api/scheduler', {paused: false}).then(function () { location.reload(); }); };
+  // Pause or resume one queue; the other queues are not touched.
+  document.querySelectorAll('[data-sched]').forEach(function (b) {
+    b.onclick = function () {
+      var queue = Number(b.closest('[data-queue]').dataset.queue || 0);
+      post('/api/scheduler', {paused: b.dataset.sched === 'pause', queue: queue}).then(function () { location.reload(); });
+    };
+  });
   var editing = false;   // the follow-the-scheduler reload waits while a form is open
   document.querySelectorAll('form.edit-form').forEach(function (f) {
     f.onsubmit = function (e) {
@@ -33,11 +37,14 @@
       p.then(function () { location.reload(); });
     };
   });
-  // Follow the scheduler: reload when its state changes.
+  // Follow the schedulers: reload when a queue's state changes.
   var last = null;
   setInterval(function () {
     fetch('/api/queue', {credentials: 'same-origin'}).then(function (r) { return r.json(); }).then(function (j) {
-      var sig = j.state + '|' + (j.current && j.current.id) + '|' + j.queued.length + '|' + j.history.length;
+      var sig = (j.queues || [j]).map(function (q) {
+        return q.state + '|' + q.online + '|' + (q.current && q.current.id) + '|' + (q.current && q.current.run_id) +
+               '|' + q.queued.length + '|' + q.history.length;
+      }).join(';');
       if (last !== null && sig !== last && !editing) location.reload();
       last = sig;
     }).catch(function () {});

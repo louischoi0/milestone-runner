@@ -1,30 +1,28 @@
 [Unit]
-Description=milestone runner: web UI, JSON API and origin/dev sync (127.0.0.1:8740)
+Description=milestone runner main: web UI, JSON API, work queues, workers' API, origin/dev sync (127.0.0.1:8740)
 Wants=milestone-runner-store.service
 After=milestone-runner-store.service network-online.target
 
 [Service]
 WorkingDirectory=/home/ukjin/workspaces/orchestration
 Environment=RUNNER_STORE_PORT=15440 RUNNER_WEB_HOST=127.0.0.1 RUNNER_WEB_PORT=8740
-Environment=RUNNER_CKDBS_DIR=%h/workspaces/ckdbs
-# Run limits per session (N3); proposals until R1 measures a real stage (Q7).
-Environment=RUNNER_MAX_TURNS=300 RUNNER_MAX_BUDGET_USD=30 RUNNER_MAX_WALL_S=14400
-# Claude Code sessions build and test ckdbs: they need its toolchain on PATH.
-Environment=PATH=%h/.local/bin:%h/.cargo/bin:/usr/local/bin:/usr/bin:/bin
+# Main starts no Claude Code session: each work queue has a worker process
+# (milestone-runner-worker@<queue>.service; queue 0's on this server, queue
+# 1's on the other server). RUNNER_QUEUES, RUNNER_QUEUE_LABELS name them.
+Environment=RUNNER_QUEUES=2
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 # RUNNER_API_KEY=... (mode 0600). Required: the tunnel publishes this port
 # as workflow.kdbs.dev, so a missing file fails the unit instead of serving
-# without a key.
+# without a key. The same file holds RUNNER_WORKER_TOKEN_0 and
+# RUNNER_WORKER_TOKEN_1, one per queue: a worker without its queue's token
+# cannot connect.
 EnvironmentFile=%h/.config/milestone-runner/web.env
 ExecStart=/home/ukjin/workspaces/orchestration/.venv/bin/python -m runner serve
 Restart=always
 RestartSec=5
-# A run's Claude Code session writes the ckdbs worktrees, ~/.claude and build
-# trees under ~/bench-runs, so the home directory is not read-only here.
-# Stopping or restarting this unit ends the active session (resumable).
+# Stopping or restarting this unit ends no session: the sessions run in the
+# workers, which keep their writes until main is back and then send them.
 NoNewPrivileges=yes
-# mixed: SIGTERM reaches the runner only, so it records its active runs as
-# lost (resumable) before their claude CLIs are stopped with it.
-KillMode=mixed
 TimeoutStopSec=20
 
 [Install]

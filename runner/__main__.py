@@ -3,7 +3,11 @@
   schema           create the store's tables (idempotent)
   sync [--force]   fetch origin/dev once; parse and index when it moved
   check            R0 exit: the stored board matches milestones.md row for row
-  serve            web server + the 60 s fetch loop
+  serve            the main process: web server, the 60 s fetch loop, the
+                   work queues and the workers' API. It starts no session.
+  worker           one queue's worker: its scheduler flow and its Claude Code
+                   sessions (RUNNER_QUEUE; see runner/worker.py). One per
+                   queue: queue 0's on the main server, queue 1's on the other.
 """
 
 from __future__ import annotations
@@ -82,8 +86,14 @@ def main(argv=None) -> int:
     sp.add_argument("--force", action="store_true")
     sub.add_parser("check")
     sub.add_parser("serve")
+    sub.add_parser("worker")
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
+
+    if args.cmd == "worker":        # a worker reaches main only; it has no store and no mirror
+        logging.getLogger("httpx").setLevel(logging.WARNING)     # one line per request otherwise
+        from .worker import main as worker_main
+        return worker_main()
 
     cfg = config_mod.load()
     store = Store(cfg.store_host, cfg.store_port)
@@ -110,18 +120,21 @@ def main(argv=None) -> int:
     if args.cmd == "serve":
         import uvicorn
         from .web.app import create_app
-        from .executor import Executor, default_cli_path, limits_from_env
-        import os
-        from pathlib import Path
-        ex = Executor(store, Path(os.environ.get("RUNNER_CKDBS_DIR", str(Path.home() / "workspaces" / "ckdbs"))),
-                      limits_from_env(), cli_path=default_cli_path())
-        from .scheduler import Scheduler
-        from .billing import ApiKey
-        ex.apikey = ApiKey(Path(os.environ.get("RUNNER_ANTHROPIC_KEY_FILE",
-                                               str(Path.home() / ".config" / "milestone-runner" / "anthropic.key"))))
-        app = create_app(cfg, store, Syncer(cfg, store, mirror), executor=ex, scheduler=Scheduler(store, ex))
-        uvicorn.run(app, host=cfg.web_host, port=cfg.web_port, log_level="info",
-                    server_header=False, proxy_headers=True, timeout_graceful_shutdown=3, forwarded_allow_ips="127.0.0.1")
+        from .hub import Hub
+        from .scheduler import QueueSet, Scheduler
+        hub = Hub(store, queues=cfg.queues, labels=list(cfg.queue_labels))
+        queues = QueueSet([Scheduler(store, hub, q, label=cfg.queue_labels[q]) for q in range(cfg.queues)])
+        hub.attach(queues)
+        missing = [q for q in range(cfg.queues) if q not in cfg.worker_tokens]
+        if missing:
+            logging.getLogger("runner").warning(
+                "no RUNNER_WORKER_TOKEN_<n> for queue(s) %s: no worker can connect for them", missing)
+        app = create_app(cfg, store, Syncer(cfg, store, mirror), executor=hub, scheduler=queues)
+        server = uvicorn.Server(uvicorn.Config(
+            app, host=cfg.web_host, port=cfg.web_port, log_level="info", server_header=False,
+            proxy_headers=True, timeout_graceful_shutdown=3, forwarded_allow_ips="127.0.0.1"))
+        hub.stopping = lambda: server.should_exit
+        server.run()
         return 0
     return 2
 

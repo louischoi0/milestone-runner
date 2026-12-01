@@ -8,6 +8,11 @@ kept in memory for the live view and written to the kdbs `event` table.
 
 Several runs may be active at once (Go ahead does not wait for the
 scheduler), but at most one per milestone: a milestone has one worktree.
+
+An executor belongs to one work queue and runs in that queue's worker
+process, on that worker's host (worker.py). There its `store`, `ms` and
+`ids` are the worker's links to the main process; in one process (tests)
+they are the kdbs store itself.
 Limits per run (N3): turns, cost, wall
 clock; exceeding one stops the turn and leaves the run waiting.
 """
@@ -124,10 +129,12 @@ class Run:
     task: Optional[asyncio.Task] = None
     last_error: Optional[str] = None
     stderr_tail: deque = field(default_factory=lambda: deque(maxlen=STDERR_KEEP))
+    queue: int = 0                       # the work queue whose worker runs it
 
     def summary(self) -> dict:
         return {
-            "id": self.id, "mkey": self.mkey, "sid": self.sid, "branch": self.branch,
+            "id": self.id, "mkey": self.mkey, "mid": self.mid, "sid": self.sid, "branch": self.branch,
+            "queue": self.queue,
             "worktree": self.worktree, "session_id": self.session_id, "state": self.state,
             "outcome": self.outcome, "cost": self.cost, "turns": self.turns, "errors": self.errors,
             "auto_gate": self.auto_gate, "billing": self.billing, "auto_continues": self.auto_continues,
@@ -211,8 +218,13 @@ def build_prompt(mid: str, sid: str, order_path: str, worktree: str, branch: str
 
 
 class Executor:
-    def __init__(self, store: Store, ckdbs_dir: Path, limits: Limits, cli_path: Optional[str] = None):
+    def __init__(self, store: Store, ckdbs_dir: Path, limits: Limits, cli_path: Optional[str] = None,
+                 queue: int = 0):
         self.store = store
+        self.queue = int(queue)
+        self.ids = None         # run and approval ids from the main process; None = this process issues them
+        self.extra_env: dict[str, str] = {}     # added to every session's environment (msync's way to main)
+        self.on_end = None      # called with the run when its session task ends
         self.ckdbs = Path(ckdbs_dir)
         self.limits = limits
         self.cli_path = cli_path
@@ -227,17 +239,30 @@ class Executor:
     # -- ids, bookkeeping ----------------------------------------------------
 
     def _init_ids(self) -> None:
-        if not self._ids_ready:
+        if not self._ids_ready and self.ids is None:
             self._next_event = self.store.max_id("event") + 1
             self._next_approval = self.store.max_id("approval") + 1
             self._ids_ready = True
 
+    async def _new_run_id(self) -> int:
+        if self.ids is not None:
+            return await self.ids.run()
+        return max(int(time.time() * 1000), await asyncio.to_thread(self.store.max_id, "run") + 1,
+                   max(self.runs, default=0) + 1)
+
+    async def _new_approval_id(self) -> int:
+        if self.ids is not None:
+            return await self.ids.approval()
+        aid = self._next_approval
+        self._next_approval += 1
+        return aid
+
     def recover(self) -> int:
-        """Runs left active by a crash or restart are marked `lost`; their
-        session can be resumed from the page (F10)."""
+        """Runs of this queue left active by a crash or restart are marked
+        `lost`; their session can be resumed from the page (F10)."""
         n = 0
         for r in self.store.runs(limit=50):
-            if r["state"] in ACTIVE_STATES:
+            if r["state"] in ACTIVE_STATES and r.get("queue", 0) == self.queue:
                 self.store.run_update(r["id"], state="lost", ended_at=datetime.now(timezone.utc),
                                       outcome="the runner restarted while this run was active; resume it")
                 n += 1
@@ -324,7 +349,10 @@ class Executor:
     async def start(self, *, mkey: str, mid: str, sid: str, order_path: str, note: str = "",
                     resume_of: Optional[dict] = None, handoff_of: Optional[dict] = None,
                     auto_gate: bool = False,
-                    model: Optional[str] = None, billing: Optional[str] = None) -> Run:
+                    model: Optional[str] = None, billing: Optional[str] = None,
+                    queue: Optional[int] = None) -> Run:
+        if queue is not None and int(queue) != self.queue:
+            raise RuntimeError(f"this executor runs queue {self.queue}, not queue {queue}")
         model = check_model(model)
         billing = self.check_billing(billing)
         busy = self.active_for(mkey)
@@ -332,14 +360,13 @@ class Executor:
             raise RuntimeError(f"run {busy.id} is already active on {mkey}; its worktree takes one session at a time")
         await asyncio.to_thread(self._init_ids)
         branch, wt = await asyncio.to_thread(self.prepare_worktree, mid)
-        run_id = max(int(time.time() * 1000), await asyncio.to_thread(self.store.max_id, "run") + 1,
-                     max(self.runs, default=0) + 1)
+        run_id = await self._new_run_id()
         if resume_of:
             prompt = note.strip() or RESUME_DEFAULT
             prompt += "\n" + (AUTO_GATE_ON.format(run=run_id) if auto_gate else AUTO_GATE_OFF)
         else:
             prompt = build_prompt(mid, sid, order_path, str(wt), branch, note, auto_gate, run_id)
-        run = Run(id=run_id, auto_gate=auto_gate, billing=billing, model=model, mkey=mkey, mid=mid, sid=sid, order_path=order_path,
+        run = Run(id=run_id, queue=self.queue, auto_gate=auto_gate, billing=billing, model=model, mkey=mkey, mid=mid, sid=sid, order_path=order_path,
                   branch=branch, worktree=str(wt), prompt=prompt, started_at=datetime.now(timezone.utc),
                   resumed_from=resume_of["id"] if resume_of else None,
                   resume_session=resume_of["session_id"] if resume_of else None,
@@ -350,7 +377,7 @@ class Executor:
             "id": run.id, "mkey": mkey, "sid": sid, "branch": branch, "worktree": str(wt), "prompt": prompt,
             "session_id": run.resume_session, "resumed_from": run.resumed_from or run.handoff_from,
             "started_at": run.started_at,
-            "state": run.state, "auto_gate": auto_gate})
+            "state": run.state, "auto_gate": auto_gate, "queue": self.queue})
         await asyncio.to_thread(self.store.run_set_model, run.id, model)
         self.runs[run.id] = run
         run.task = asyncio.create_task(self._main(run), name=f"run-{run.id}")
@@ -445,8 +472,7 @@ class Executor:
                 run.errors += 1
                 await self._emit(run, "denied", tool=tool, ask=what, reason=d.reason)
                 return PermissionResultDeny(message=d.reason)
-            aid = self._next_approval
-            self._next_approval += 1
+            aid = await self._new_approval_id()
             fut = asyncio.get_running_loop().create_future()
             a = Approval(aid, tool, what, d.reason, datetime.now(timezone.utc), fut)
             run.approvals[aid] = a
@@ -472,6 +498,7 @@ class Executor:
                  max_budget_usd: Optional[float] = None):
         from claude_agent_sdk import ClaudeAgentOptions
         env = {"RUNNER_RUN_ID": str(run.id), "GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never"}
+        env.update(self.extra_env)
         env.update(self._credential_env(run))
         return ClaudeAgentOptions(
             cwd=run.worktree,
@@ -530,8 +557,8 @@ class Executor:
                            "handoff. Before any work, rebuild where it stopped from the order's Stage log, the work "
                            "branch's commits, the worktree's uncommitted files and the milestone's msync history.")
 
-    def check_billing(self, billing: Optional[str]) -> str:
-        """A valid billing mode, and for api, a usable server-side key now."""
+    def check_billing(self, billing: Optional[str], queue: Optional[int] = None) -> str:
+        """A valid billing mode, and for api, a usable key on this host now."""
         from .billing import check_mode
         mode = check_mode(billing)
         if mode == "api":
@@ -754,6 +781,11 @@ class Executor:
             await self._record(run, "session-end", note=f"run {run.state}: {run.outcome or ''}"[:250])
             for q in list(run.subscribers):
                 q.put_nowait(None)
+            if self.on_end is not None:
+                try:
+                    self.on_end(run)
+                except Exception:
+                    log.exception("run %s: end hook failed", run.id)
 
 
 _SIGNALS = {143: ("SIGTERM", "something outside the run stopped the claude CLI: a service stop or restart, "

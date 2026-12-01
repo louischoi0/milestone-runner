@@ -12,6 +12,7 @@
   <div><dt>turns</dt><dd id="turns">{{ r.turns if r.turns is not none else '—' }}</dd></div>
   <div><dt>model</dt><dd id="model">{{ r.model_used or '—' }}{% if r.model %} <span class="muted">(asked: {{ r.model }})</span>{% else %} <span class="muted">(default)</span>{% endif %}</dd></div>
   <div><dt>errors</dt><dd id="errors">{{ r.errors }}</dd></div>
+  <div><dt>queue</dt><dd>{{ r.queue|default(0) }}</dd></div>
   <div><dt>branch</dt><dd><code>{{ r.branch }}</code></dd></div>
   <div><dt>session</dt><dd><code id="session">{{ r.session_id or '—' }}</code></dd></div>
 </dl>

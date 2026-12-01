@@ -25,6 +25,7 @@
 <li data-id="{{ i.id }}"><a class="mid" href="/m/{{ i.mkey }}">{{ i.mkey }}</a> {{ titles.get(i.mkey, '')[:50] }}
   <span class="muted">· {{ 'whole milestone' if i.scope == 'ALL' else i.scope }}</span>
   {% if i.state in ('failed', 'stopped') %}<span class="pill q-{{ i.state }}">{{ i.state }}</span>{% endif %}
+  {% if i.queue %}<span class="badge">queue {{ i.queue }}</span>{% endif %}
   <span class="badge model">{{ i.model or 'default' }}</span>
   {% if i.ended_at %}<span class="muted small">{{ i.ended_at.strftime('%m-%d %H:%M') }}</span>{% endif %}
   {% if i.run_id %}<a href="/runs/{{ i.run_id }}">run →</a>{% endif %}
@@ -32,25 +33,28 @@
   {% if i.state != 'done' %}<button class="small" data-act="requeue">Queue again</button>{% endif %}</li>
 {% endmacro %}
 {% block body %}
-{% if sched %}
-<section class="panel sched-panel" id="scheduler">
+{% for sched in scheds or [] %}
+{% set sfx = '' if sched.queue == 0 else '-' ~ sched.queue %}
+{% set mine = sched.runs if sched.runs is defined else active %}
+<section class="panel sched-panel" id="scheduler{{ sfx }}" data-queue="{{ sched.queue }}">
   <div class="sched-head">
-    <h2>Scheduler</h2>
+    <h2>{% if scheds|length > 1 %}Queue {{ sched.queue }} <span class="muted">— {{ sched.label }}</span>{% else %}Scheduler{% endif %}</h2>
     <span class="pill {{ 'ok' if sched.online else 'st-open' }}">{{ 'online' if sched.online else 'offline' }}</span>
     <span class="pill sched-{{ sched.state }}">{{ sched.state }}</span>
+    {% if sched.worker %}<span class="muted small">worker {{ sched.worker }}</span>{% endif %}
     {% if sched.last_tick %}<span class="muted small">checked {{ sched.last_tick.strftime('%H:%M:%S') }} UTC</span>{% endif %}
-    <a class="more" href="/queue">Queue page →</a>
+    <a class="more" href="/queue#queue-{{ sched.queue }}">Queue page →</a>
   </div>
   {% if sched.paused %}
   {% set p = sched.pause %}{% set head = sched.queued[0] if sched.queued else None %}
-  <div class="pause-banner" id="pause-banner" data-queued="{{ sched.queued|length }}"
+  <div class="pause-banner" id="pause-banner{{ sfx }}" data-queue="{{ sched.queue }}" data-queued="{{ sched.queued|length }}"
        data-next="{{ (head.mkey ~ (' (resumes run ' ~ head.resume_of ~ ')' if head.resume_of else '')) if head else '' }}">
     <div class="pause-text">
       <b>Scheduler paused{% if p and p.at %} since {{ p.at.strftime('%m-%d %H:%M') }} UTC{% endif %}</b>
       {% if p and p.item %}
         — <a class="mid" href="/m/{{ p.item.mkey }}">{{ p.item.mkey }}</a> {{ p.item.state }}{% if p.item.run_id %}
         (<a href="/runs/{{ p.item.run_id }}">run {{ p.item.run_id }}</a>){% endif %}{% if p.item.requeued %}, since queued again{% endif %}.
-        <span class="muted">A failed or stopped job pauses the flow so the next one does not start over it.</span>
+        <span class="muted">A failed or stopped job pauses {{ 'this queue' if scheds|length > 1 else 'the flow' }} so the next one does not start over it.{% if scheds|length > 1 %} The other queue goes on.{% endif %}</span>
       {% else %}
         — paused by the operator.
       {% endif %}
@@ -58,31 +62,31 @@
         <b>{{ head.mkey }}</b>{% if head.resume_of %} (resumes run {{ head.resume_of }}){% endif %}.{% else %}Nothing is queued.{% endif %}</div>
     </div>
     <div class="pause-act">
-      <button type="button" class="primary" id="sched-resume">Resume scheduler</button>
-      <button type="button" id="sched-cancel" hidden>Cancel</button>
+      <button type="button" class="primary sched-resume" id="sched-resume{{ sfx }}">Resume scheduler</button>
+      <button type="button" class="sched-cancel" id="sched-cancel{{ sfx }}" hidden>Cancel</button>
     </div>
-    <p class="pause-msg small" id="sched-msg" role="status" hidden></p>
+    <p class="pause-msg small sched-msg" id="sched-msg{{ sfx }}" role="status" hidden></p>
   </div>
   {% endif %}
   {% if sched.last_error %}<p class="banner err">{{ sched.last_error }}</p>{% endif %}
   {% if sched.waiting_on %}<p class="muted">{{ sched.waiting_on }}</p>{% endif %}
   <div class="split">
     <div>
-      <h3>In progress <span class="count">{{ active|length }}</span></h3>
-      {% if active %}
+      <h3>In progress <span class="count">{{ mine|length }}</span></h3>
+      {% if mine %}
       <ul class="list compact">
-        {% for a in active %}
+        {% for a in mine %}
         <li><a class="mid" href="/m/{{ a.mkey }}">{{ a.mkey }}</a>
           {{ 'whole milestone' if a.sid == 'ALL' else a.sid }}
           <span class="pill run-{{ a.state }}">{{ a.state }}</span>
-          <span class="badge">{{ 'scheduler' if sched.current and sched.current.run_id == a.id else 'go ahead' }}</span>
+          <span class="badge">{{ 'scheduler' if a.id in sched_runs else 'go ahead' }}</span>
           {% if a.auto_gate %}<span class="badge wait">auto gate</span>{% endif %}
           <span class="badge model" title="asked for: {{ a.model or 'default' }}">{{ a.model_used or a.model or 'default' }}</span>
           <a href="/runs/{{ a.id }}">run →</a></li>
         {% endfor %}
       </ul>
       {% else %}<p class="muted">No session open.</p>{% endif %}
-      {% if ext_sessions %}
+      {% if ext_sessions and sched.queue == 0 %}
       <h3>Sessions outside the runner <span class="count">{{ ext_sessions|length }}</span></h3>
       <ul class="list compact">
         {% for x in ext_sessions %}
@@ -107,7 +111,7 @@
     </div>
   </div>
 </section>
-{% endif %}
+{% endfor %}
 {% if left and (left.done or left.pending or left.removed) %}
 <section class="panel" id="queue-left">
   <div class="sched-head"><h2>Out of the queue</h2>
@@ -124,7 +128,7 @@
   </div>
 </section>
 {% endif %}
-{% if sched %}<script src="/static/board.js" defer></script>{% endif %}
+{% if scheds %}<script src="/static/board.js" defer></script>{% endif %}
 <section class="summary">
   <div><b>{{ total }}</b><span>milestones</span></div>
   <div><b>{{ not_closed }}</b><span>not closed</span></div>

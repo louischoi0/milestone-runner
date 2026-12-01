@@ -2,35 +2,43 @@
 {% block title %}Queue · Milestone runner{% endblock %}
 {% macro scope(i) %}{{ 'whole milestone' if i.scope == 'ALL' else i.scope }}{% endmacro %}
 {% block body %}
-<h1>Work queue</h1>
-<section class="panel" id="sched" data-paused="{{ 'yes' if s.paused else 'no' }}">
+<h1>Work queue{{ 's' if scheds|length > 1 }}</h1>
+{% if scheds|length > 1 %}
+<p class="muted">The queues are independent: each has its own worker, on its own server, and runs one milestone at a
+  time. A queue that is paused, waiting for you or offline does not hold the other.</p>
+{% endif %}
+{% for s in scheds %}
+{% set cur_run = s.cur_run %}
+<section class="panel sched" id="queue-{{ s.queue }}" data-queue="{{ s.queue }}" data-paused="{{ 'yes' if s.paused else 'no' }}">
   <div class="sched-head">
+    <h2>Queue {{ s.queue }} <span class="muted">— {{ s.label }}</span></h2>
+    <span class="pill {{ 'ok' if s.online else 'st-open' }}">worker {{ 'online' if s.online else 'offline' }}</span>
     <span class="pill sched-{{ s.state }}">scheduler {{ s.state }}</span>
-    {% if s.paused %}<button id="resume" class="primary">Resume scheduler</button>{% else %}<button id="pause">Pause scheduler</button>{% endif %}
+    {% if s.worker %}<span class="muted small">{{ s.worker }}</span>{% endif %}
+    {% if s.paused %}<button data-sched="resume" class="primary">Resume scheduler</button>{% else %}<button data-sched="pause">Pause scheduler</button>{% endif %}
   </div>
+  {% if not s.online %}
+    <p class="banner muted-banner">This queue's worker is offline. Items can be queued; they start when the worker connects.</p>
+  {% endif %}
   {% if s.current %}
     <p>Running <a class="mid" href="/m/{{ s.current.mkey }}">{{ s.current.mkey }}</a> {{ scope(s.current) }}
       {% if s.current.auto_gate %}<span class="badge wait">auto gate</span>{% endif %}
       <span class="badge model">{{ (cur_run.model_used if cur_run else None) or s.current.model or 'default' }}</span>
-      — <a href="/runs/{{ s.current.run_id }}">run {{ s.current.run_id }}</a>{% if cur_run %}: {{ cur_run.state }}{% endif %}</p>
+      {% if s.current.run_id %}— <a href="/runs/{{ s.current.run_id }}">run {{ s.current.run_id }}</a>{% if cur_run %}: {{ cur_run.state }}{% endif %}{% else %}— starting{% endif %}</p>
     {% if cur_run and cur_run.state in ('idle', 'waiting', 'interrupted') and not cur_run.finished_marker %}
-      <p class="banner live">The run is waiting for you; the queue waits with it. <a href="/runs/{{ cur_run.id }}">Answer it →</a></p>
+      <p class="banner live">The run is waiting for you; this queue waits with it. <a href="/runs/{{ cur_run.id }}">Answer it →</a></p>
     {% endif %}
   {% elif s.waiting_on %}
     <p class="muted">{{ s.waiting_on }}</p>
   {% elif s.paused %}
-    <p class="muted">Paused: nothing new starts. A failed or stopped item pauses the scheduler; resume it to go on.</p>
+    <p class="muted">Paused: nothing new starts in this queue. A failed or stopped item pauses its queue; resume it to go on.</p>
   {% elif not s.queued %}
-    <p class="muted">The queue is empty. Add a milestone from its page with <b>Into queue</b>.</p>
+    <p class="muted">This queue is empty. Add a milestone from its page: choose the queue, then <b>Into queue</b>.</p>
   {% endif %}
   {% if s.last_error %}<p class="banner err">{{ s.last_error }}</p>{% endif %}
-  <p class="muted">One flow: the scheduler runs the head of the queue, and starts the next when that run writes its end
-    marker (<code>MILESTONE &lt;id&gt; closed</code>, or <code>STAGE &lt;id&gt; landed</code> for a one-stage item).
-    A run that stops, fails or ends with <code>stopped</code> pauses the scheduler.</p>
-</section>
 
-<h2>Queued <span class="count">{{ s.queued|length }}</span></h2>
-{% if s.queued %}
+  <h3>Queued <span class="count">{{ s.queued|length }}</span></h3>
+  {% if s.queued %}
 <ol class="list queue">
   {% for i in s.queued %}
   <li data-id="{{ i.id }}">
@@ -75,15 +83,21 @@
   </li>
   {% endfor %}
 </ol>
-{% else %}
-<p class="muted">Nothing queued.</p>
-{% endif %}
+  {% else %}
+  <p class="muted">Nothing queued.</p>
+  {% endif %}
+</section>
+{% endfor %}
+<p class="muted">One flow per queue: its scheduler runs the head of the queue, and starts the next when that run writes
+  its end marker (<code>MILESTONE &lt;id&gt; closed</code>, or <code>STAGE &lt;id&gt; landed</code> for a one-stage item).
+  A run that stops, fails or ends with <code>stopped</code> pauses its own queue only.</p>
 
-<h2 id="history">History{% if s.history %} <span class="count">{{ s.history|length }}</span>{% endif %}</h2>
-{% if s.history %}
+<h2 id="history">History{% if history %} <span class="count">{{ history|length }}</span>{% endif %}</h2>
+{% if history %}
 <ul class="list compact">
-  {% for i in s.history %}
+  {% for i in history %}
   <li data-id="{{ i.id }}"><span class="pill q-{{ i.state }}">{{ i.state }}</span>
+    {% if scheds|length > 1 %}<span class="badge">queue {{ i.queue }}</span>{% endif %}
     <a class="mid" href="/m/{{ i.mkey }}">{{ i.mkey }}</a> {{ scope(i) }}
     {% if i.run_id %}· <a href="/runs/{{ i.run_id }}">run {{ i.run_id }}</a>{% endif %}
     {% if i.ended_at %}· {{ i.ended_at.strftime('%m-%d %H:%M') }}{% endif %}

@@ -90,6 +90,12 @@ ADDED_COLUMNS = [
     # queue and came back: the old session writes a handoff, a new session
     # takes it over) or NULL / "resume" (a lost run: its session is resumed).
     ("queue_item", "resume_mode", "varchar(16) NULL"),
+    # Which work queue an item is in ("0", "1", ...); NULL = queue 0, so the
+    # rows written before the queues were split stay in queue 0.
+    ("queue_item", "queue", "varchar(16) NULL"),
+    # Which queue's worker ran a run; NULL = queue 0. A session lives on its
+    # worker's host, so a resume or a handoff goes back to the same worker.
+    ("run", "worker", "varchar(16) NULL"),
 ]
 SNAPSHOT_TABLES = ("milestone", "stage", "item", "issue", "text_chunk")
 
@@ -195,6 +201,23 @@ def p_ts(dt: Optional[datetime]):
 
 class StoreError(RuntimeError):
     pass
+
+
+def _p_queue(v):
+    """A queue number as stored: text, NULL for queue 0."""
+    return p_text(None if not v else str(int(v)))
+
+
+def _with_queue(rows: list[dict], col: str = "queue") -> list[dict]:
+    """Adds the int `queue` of each row (NULL or a row from before the
+    column existed = queue 0)."""
+    for r in rows:
+        raw = r.get(col)
+        try:
+            r["queue"] = int(raw) if raw not in (None, "") else 0
+        except (TypeError, ValueError):
+            r["queue"] = 0
+    return rows
 
 
 def _decode(fields: list[dict], raw_rows: list[list[Optional[bytes]]]) -> list[dict[str, Any]]:
@@ -542,6 +565,8 @@ class Store:
              p_ts(r["started_at"]), p_ts(None), p_text(r["state"]), p_text(None),
              p_dec(None), (kwp.T_INT32, 0, None), p_int(0), p_int(0, kwp.T_INT32),
              p_bool(bool(r.get("auto_gate")))])
+        if r.get("queue"):
+            self.run_update(r["id"], worker=r["queue"])
 
     def run_set_model(self, run_id: int, model: Optional[str], used: Optional[str] = None) -> None:
         self.execute("UPDATE run SET model = ?, model_used = ? WHERE id = ?",
@@ -551,7 +576,7 @@ class Store:
         enc = {"session_id": p_text, "state": p_text, "outcome": lambda v: p_text(None if v is None else fit(v, 700)),
                "ended_at": p_ts, "cost": p_dec, "turns": lambda v: p_int(v, kwp.T_INT32),
                "events": p_int, "errors": lambda v: p_int(v, kwp.T_INT32), "auto_gate": p_bool,
-               "model": p_text, "model_used": p_text}
+               "model": p_text, "model_used": p_text, "worker": _p_queue}
         cols = [k for k in f if k in enc]
         if not cols:
             return
@@ -560,13 +585,18 @@ class Store:
 
     def runs(self, mkey: Optional[str] = None, limit: int = 200) -> list[dict]:
         if mkey:
-            return self.query(f"SELECT * FROM run WHERE mkey = ? ORDER BY id DESC LIMIT {int(limit)}",
-                              [p_text(mkey)])
-        return self.query(f"SELECT * FROM run ORDER BY id DESC LIMIT {int(limit)}")
+            return _with_queue(self.query(f"SELECT * FROM run WHERE mkey = ? ORDER BY id DESC LIMIT {int(limit)}",
+                                          [p_text(mkey)]), "worker")
+        return _with_queue(self.query(f"SELECT * FROM run ORDER BY id DESC LIMIT {int(limit)}"), "worker")
 
     def run(self, run_id: int) -> Optional[dict]:
-        rows = self.query("SELECT * FROM run WHERE id = ?", [p_int(run_id)])
+        rows = _with_queue(self.query("SELECT * FROM run WHERE id = ?", [p_int(run_id)]), "worker")
         return rows[0] if rows else None
+
+    def max_event_seq(self, run_id: int) -> int:
+        """The newest stored event seq of a run, -1 when it has none."""
+        rows = self.query("SELECT seq FROM event WHERE run = ? ORDER BY id DESC LIMIT 1", [p_int(run_id)])
+        return rows[0]["seq"] if rows else -1
 
     def event_insert(self, eid_start: int, run_id: int, seq: int, body: str) -> int:
         """Writes one event as chunks; returns how many ids it used."""
@@ -611,10 +641,12 @@ class Store:
                       p_bool(q["auto_gate"]), p_text(fit(q.get("note") or "", 3000)), p_int(q["position"]),
                       p_text(q.get("state", "queued")), (kwp.T_INT64, 0, None), (kwp.T_INT64, 0, None),
                       p_ts(q["added_at"]), p_ts(None), p_ts(None), p_text(None)])
+        if q.get("queue"):
+            self.queue_update(q["id"], queue=q["queue"])
 
     def queue_update(self, qid: int, **f) -> None:
         nul = lambda v: (kwp.T_INT64, 0, None) if v is None else p_int(v)
-        enc = {"model": p_text, "billing": p_text, "resume_mode": p_text, "note": lambda v: p_text(fit(v or "", 3000)), "auto_gate": p_bool,
+        enc = {"queue": _p_queue, "model": p_text, "billing": p_text, "resume_mode": p_text, "note": lambda v: p_text(fit(v or "", 3000)), "auto_gate": p_bool,
                "state": p_text, "position": p_int, "run_id": nul, "resume_of": nul, "started_at": p_ts,
                "ended_at": p_ts, "outcome": lambda v: p_text(None if v is None else fit(v, 700))}
         cols = [k for k in f if k in enc]
@@ -622,30 +654,37 @@ class Store:
             self.execute("UPDATE queue_item SET " + ", ".join(f"{c} = ?" for c in cols) + " WHERE id = ?",
                          [enc[c](f[c]) for c in cols] + [p_int(qid)])
 
-    def queue_items(self, states: Optional[tuple] = None) -> list[dict]:
-        rows = self.query("SELECT * FROM queue_item ORDER BY position, id")
-        return [r for r in rows if states is None or r["state"] in states]
+    def queue_items(self, states: Optional[tuple] = None, queue: Optional[int] = None) -> list[dict]:
+        """Items in position order; `queue` keeps one queue's items only."""
+        rows = _with_queue(self.query("SELECT * FROM queue_item ORDER BY position, id"))
+        return [r for r in rows if (states is None or r["state"] in states)
+                and (queue is None or r["queue"] == queue)]
 
     def queue_item(self, qid: int) -> Optional[dict]:
-        rows = self.query("SELECT * FROM queue_item WHERE id = ?", [p_int(qid)])
+        rows = _with_queue(self.query("SELECT * FROM queue_item WHERE id = ?", [p_int(qid)]))
         return rows[0] if rows else None
 
     def queue_delete(self, qid: int) -> None:
         self.execute("DELETE FROM queue_item WHERE id = ?", [p_int(qid)])
 
-    def scheduler_paused(self) -> bool:
-        rows = self.query("SELECT paused FROM scheduler WHERE id = 1")
+    # One scheduler row per queue: id = queue + 1, so the row written before
+    # the queues were split (id 1) is queue 0's.
+
+    def scheduler_paused(self, queue: int = 0) -> bool:
+        rows = self.query("SELECT paused FROM scheduler WHERE id = ?", [p_int(queue + 1)])
         return bool(rows and rows[0]["paused"])
 
-    def scheduler_row(self) -> Optional[dict]:
-        rows = self.query("SELECT paused, updated_at FROM scheduler WHERE id = 1")
+    def scheduler_row(self, queue: int = 0) -> Optional[dict]:
+        rows = self.query("SELECT paused, updated_at FROM scheduler WHERE id = ?", [p_int(queue + 1)])
         return rows[0] if rows else None
 
-    def scheduler_set(self, paused: bool, at: datetime) -> None:
-        if self.query("SELECT id FROM scheduler WHERE id = 1"):
-            self.execute("UPDATE scheduler SET paused = ?, updated_at = ? WHERE id = 1", [p_bool(paused), p_ts(at)])
+    def scheduler_set(self, paused: bool, at: datetime, queue: int = 0) -> None:
+        if self.query("SELECT id FROM scheduler WHERE id = ?", [p_int(queue + 1)]):
+            self.execute("UPDATE scheduler SET paused = ?, updated_at = ? WHERE id = ?",
+                         [p_bool(paused), p_ts(at), p_int(queue + 1)])
         else:
-            self.execute("INSERT INTO scheduler (id, paused, updated_at) VALUES (1, ?, ?)", [p_bool(paused), p_ts(at)])
+            self.execute("INSERT INTO scheduler (id, paused, updated_at) VALUES (?, ?, ?)",
+                         [p_int(queue + 1), p_bool(paused), p_ts(at)])
 
     # -- milestone status and history (source of truth) ---------------------
 

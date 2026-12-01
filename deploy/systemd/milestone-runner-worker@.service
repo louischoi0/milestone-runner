@@ -1,0 +1,37 @@
+[Unit]
+Description=milestone runner worker: queue %i (scheduler flow and Claude Code sessions)
+After=network-online.target milestone-runner.service
+
+[Service]
+WorkingDirectory=%h/workspaces/orchestration
+# The instance name is the queue: worker@0 on the main server, worker@1 on
+# the other server. The same commit as main must be checked out here: a
+# worker running other code is refused by main.
+Environment=RUNNER_QUEUE=%i
+# Main, reached over TCP by the worker (main never connects to a worker). On
+# the main server this is loopback; on the other server set RUNNER_MAIN_URL in
+# the environment file to the address that reaches main.
+Environment=RUNNER_MAIN_URL=http://127.0.0.1:8740
+Environment=RUNNER_CKDBS_DIR=%h/workspaces/ckdbs
+# Run limits per session (N3).
+Environment=RUNNER_MAX_TURNS=300 RUNNER_MAX_BUDGET_USD=30 RUNNER_MAX_WALL_S=14400
+# Claude Code sessions build and test ckdbs: they need its toolchain on PATH.
+Environment=PATH=%h/.local/bin:%h/.cargo/bin:/usr/local/bin:/usr/bin:/bin
+# RUNNER_WORKER_TOKEN=... (mode 0600): the value main holds as
+# RUNNER_WORKER_TOKEN_%i. Required: a missing file fails the unit.
+EnvironmentFile=%h/.config/milestone-runner/worker-%i.env
+ExecStart=%h/workspaces/orchestration/.venv/bin/python -m runner worker
+Restart=always
+RestartSec=5
+# A session writes the ckdbs worktrees, ~/.claude and build trees under
+# ~/bench-runs, so the home directory is not read-only here.
+# Stopping or restarting this unit ends this queue's active session
+# (resumable, on this host); the other queue and main are not touched.
+NoNewPrivileges=yes
+# mixed: SIGTERM reaches the worker only, so it records its active runs as
+# lost (resumable) and sends that to main before their claude CLIs stop.
+KillMode=mixed
+TimeoutStopSec=25
+
+[Install]
+WantedBy=default.target

@@ -43,7 +43,7 @@ class FakeExecutor:
         return next((r for r in self.runs.values() if r.mkey == mkey and r.state in
                      ("starting", "running", "waiting", "interrupted", "idle")), None)
 
-    def check_billing(self, billing):
+    def check_billing(self, billing, queue=None):
         mode = billing or "subscription"
         if mode not in ("subscription", "api") or (mode == "api" and not self.api_ok):
             raise ValueError("billing not available")
@@ -81,8 +81,9 @@ def test_one_flow_in_order_pause_on_failure_and_wait_for_go_ahead():
 
     async def flow():
         a = await sc.enqueue(mkey="QA", mid="QA", scope="ALL", auto_gate=True, note="", model="opus")
-        with pytest.raises(ValueError):
-            await sc.enqueue(mkey="QZ", mid="QZ", scope="ALL", auto_gate=False, note="", model="gpt-4")
+        z = await sc.enqueue(mkey="QZ", mid="QZ", scope="ALL", auto_gate=False, note="", model="gpt-4")
+        assert z["model"] == "claude-opus-5-5"            # a model off the allowlist falls back, never raises
+        await sc.remove(z["id"])
         await sc.enqueue(mkey="QB", mid="QB", scope="ALL", auto_gate=False, note="")
         with pytest.raises(ValueError):
             await sc.enqueue(mkey="QA", mid="QA", scope="ALL", auto_gate=False, note="")
@@ -90,7 +91,7 @@ def test_one_flow_in_order_pause_on_failure_and_wait_for_go_ahead():
             await sc.edit(a["id"], {"billing": "api"})
         ex.api_ok = True
         edited = await sc.edit(a["id"], {"billing": "api", "model": "sonnet", "note": "go", "auto_gate": False})
-        assert (edited["billing"], edited["model"], edited["note"], bool(edited["auto_gate"])) == ("api", "sonnet", "go", False)
+        assert (edited["billing"], edited["model"], edited["note"], bool(edited["auto_gate"])) == ("api", "claude-opus-5-5", "go", False)
         await sc.edit(a["id"], {"model": "opus", "auto_gate": True})
         await sc.tick()
         assert ex.started == [("QA", "ALL", True, None)] and ex.models == ["opus"] and ex.billings == ["api"]
@@ -103,7 +104,7 @@ def test_one_flow_in_order_pause_on_failure_and_wait_for_go_ahead():
         await sc.tick()                                  # QA done, its session stopped
         assert ex.stopped == [ra.id] and st.queue_item(a["id"])["state"] == "done"
         await sc.tick()
-        assert ex.started[-1] == ("QB", "ALL", False, None) and ex.models[-1] is None
+        assert ex.started[-1] == ("QB", "ALL", False, None) and ex.models[-1] == "claude-opus-5-5"
         rb = ex.runs[max(ex.runs)]
         rb.state = "idle"                                # waiting for the operator: the flow waits
         await sc.tick()
