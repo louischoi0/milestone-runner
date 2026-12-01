@@ -7,7 +7,10 @@ ExecStart=/home/ukjin/bench-runs/orchestration/kdbs-v3.5.2/build/kds_server \
     --config /home/ukjin/workspaces/orchestration/deploy/kds-store.conf \
     --log-dir /home/ukjin/bench-runs/orchestration/runtime/store --log-file kds.log
 # SIGTERM is the clean shutdown: a final checkpoint.
-Restart=on-failure
+# Restart=always: a clean exit is restarted too. On 2026-12-01 a milestone's session ran
+# `pkill -x kds_server` to clear its own test servers; this store exited with status 0 and,
+# under Restart=on-failure, stayed down. `systemctl --user stop` still stops it.
+Restart=always
 RestartSec=2
 
 [Install]

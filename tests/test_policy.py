@@ -292,3 +292,30 @@ def test_lex_splits_commands_and_drops_redirections():
 def test_a_push_beside_a_held_command_still_waits_for_the_operator():
     assert bash_decision("git push origin dev && sudo reboot").action == "ask"
     assert bash_decision("git push origin dev 2>&1 | tail -3; git reset --hard HEAD").action == "ask"
+
+
+# -- the runner's store is a kds_server too -----------------------------------
+
+@pytest.mark.parametrize("cmd", [
+    "kill -9 -- -2828496 2>/dev/null; kill -9 2828496 2>/dev/null; pkill -x kds_server 2>/dev/null; sleep 2",
+    "pkill kds_server", "pkill -9 kds_server", "pkill -f kds_server", "pkill -x 'kds_server'", "pkill kds",
+    "pkill -u ukjin -x kds_server", "pkill server", "pkill -f bench-runs/orchestration", 'pkill -f "$HOME/bench-runs"',
+    "killall kds_server", "killall -9 kds_server", "/usr/bin/killall -q kds_server",
+    "kill $(pgrep kds_server)", "kill -9 $(pidof kds_server)", 'kill "$(pgrep -f kds_server)"',
+    "kill `pgrep -x kds_server`", "pgrep kds_server | xargs kill", "pgrep -f runner.db | xargs -r kill -9",
+])
+def test_killing_kds_server_by_name_is_refused_because_the_store_is_one(cmd):
+    d = bash_decision(cmd)
+    assert d.action == "deny" and "runner's own store" in d.reason and "by pid" in d.reason
+
+
+@pytest.mark.parametrize("cmd", [
+    "pkill -f 'bench-runs/gb/bin-copy/kds_server_spike'", "pkill -x kds_server_spike", "killall kds_server_spike",
+    'pkill -f "$HOME/bench-runs/gb/bin-copy/kds_server "', "pkill -f 'kds_server /home/ukjin/bench-runs/gb/data'",
+    "pkill -f '[k]ds_server .*--port 15471'", "pkill -f 'run_series.sh pilot2'", "pkill -f 'gb_s0_premise.py run'",
+    "pgrep -af kds_server", "pidof kds_server", "ps -eo pid,cmd | grep kds_server | grep -v grep",
+    "kill 12345", "kill -- -$(cat driver.pid)", "kill -9 $(cat build/kds_server.pid)",
+    "git commit -m 'never pkill kds_server by name'", "echo 'pkill -x kds_server' >> notes.md",
+])
+def test_killing_ones_own_servers_by_pid_or_by_path_is_allowed(cmd):
+    assert bash_decision(cmd).action == "allow"

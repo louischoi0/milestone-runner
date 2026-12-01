@@ -295,6 +295,7 @@ Request `{"m": method, "a": {args}}`. The queue is the token's.
 |---|---|
 | main restarts or is deployed | No session ends. Workers keep their writes and retry; at their next poll main rebuilds its view of each live run from the store and the worker's summary. |
 | main is unreachable for a while | Sessions go on. No new item is claimed. An approval waits. Writes are kept in the outbox (§5.2). |
+| the store's process is killed or exits (2026-12-01: a session's `pkill -x kds_server`, meant for its own test servers) | Its unit restarts it after 2 s (`Restart=always`). Main answers 503 meanwhile; workers keep their writes and send them when it is back; no session ends. The policy refuses a `pkill`, `killall` or `kill $(pgrep ...)` whose name or pattern the store matches, and tells the session to kill by pid or by its own path. |
 | a worker restarts or is deployed | Its active runs end as `lost` (the session is saved on that host). Its flow puts the running item back to `queued`; the same queue resumes the session. The other queue and main are not touched. |
 | a worker's host is away | Its queue shows `worker offline`. Its items stay queued and its running item stays as it is; nothing moves to another queue. When the worker reports again, the rule above applies. |
 | a worker runs other code than main | Refused (409); the queue's panel shows why. |

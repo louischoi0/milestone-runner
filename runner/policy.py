@@ -8,6 +8,7 @@ tested without a live session.
 from __future__ import annotations
 
 import re
+from pathlib import Path
 import shlex
 from dataclasses import dataclass
 from typing import Any, Optional
@@ -320,13 +321,105 @@ def push_decision(command: str, _depth: int = 0) -> Optional[Decision]:
     return None
 
 
+# The runner's own store is a `kds_server` process of this host, started by
+# the store's unit. A session that cleans up its test servers by name takes it
+# down with them (2026-12-01: `pkill -x kds_server` in a milestone's session
+# stopped the live store for 2 min 19 s).
+_STORE_NAME = "kds_server"
+_HOME = str(Path.home())
+# What `pkill -f` sees of it (deploy/systemd/milestone-runner-store.service).
+_STORE_CMDLINE = (f"{_HOME}/bench-runs/orchestration/kdbs-v3.5.2/build/kds_server "
+                  f"{_HOME}/bench-runs/orchestration/runtime/store/runner.db "
+                  f"--config {_HOME}/workspaces/orchestration/deploy/kds-store.conf "
+                  f"--log-dir {_HOME}/bench-runs/orchestration/runtime/store --log-file kds.log")
+_DENY_STORE_KILL = Decision(
+    "deny", "this selects processes by a name or pattern that the milestone runner's own store matches too - "
+            "it is a kds_server process of this host, and killing it stops the runner (2026-12-01). Kill your "
+            "own servers by pid or process group (`kill <pid>`, `kill -- -<pgid>`, a pid file), or with "
+            "`pkill -f` and a pattern that holds your binary's or data directory's own path. Do not wait for "
+            "approval: do it that way and continue.")
+_KILLERS = re.compile(r"\b(pkill|killall|pgrep|pidof)\b")
+_PKILL_ARG_OPTS = {"-g", "-G", "-P", "-s", "-t", "-u", "-U", "-F", "-c", "--pgroup", "--group", "--parent",
+                   "--session", "--terminal", "--euid", "--uid", "--pidfile", "--signal", "--ns", "--nslist",
+                   "--cgroup", "-r", "--runstates", "-O", "--older"}
+
+
+def _matches_store(pattern: str, full: bool, exact: bool) -> bool:
+    """Would `pkill`/`pgrep` with this pattern select the runner's store?"""
+    target = _STORE_CMDLINE if full else _STORE_NAME
+    pattern = re.sub(r"\$\{?HOME\}?|^~(?=/)", _HOME, pattern)     # as the shell would have expanded it
+    try:
+        rx = re.compile(pattern)
+    except re.error:
+        return _STORE_NAME in pattern or pattern in target
+    return bool(rx.fullmatch(target) if exact else rx.search(target))
+
+
+def _selects_store(words: list["Word"]) -> Optional[bool]:
+    """None: not a process selection by name. Otherwise whether `pkill`,
+    `killall`, `pgrep` or `pidof` in these words selects the runner's store."""
+    if not words:
+        return None
+    tool = words[0].text.rsplit("/", 1)[-1]
+    if tool not in ("pkill", "killall", "pgrep", "pidof"):
+        return None
+    full = exact = skip = False
+    names: list[str] = []
+    for w in words[1:]:
+        t = w.text
+        if skip:
+            skip = False
+        elif t.startswith("-") and not w.quoted and len(t) > 1:
+            if t in _PKILL_ARG_OPTS or (tool == "killall" and t in ("-s", "-u", "-o", "-y", "-Z")):
+                skip = True
+            if not t.startswith("--"):
+                full, exact = full or "f" in t[1:], exact or "x" in t[1:]
+            full, exact = full or t == "--full", exact or t == "--exact"
+        else:
+            names.append(t)
+    if tool in ("killall", "pidof"):
+        return any(n.rsplit("/", 1)[-1] == _STORE_NAME for n in names)
+    return any(_matches_store(n, full, exact) for n in names)
+
+
+def store_kill_decision(command: str) -> Optional[Decision]:
+    """The refusal for a command that would kill the runner's store by its
+    process name: `pkill`/`killall` that select it, or `pgrep`/`pidof` that
+    select it in a command that also kills."""
+    if not _KILLERS.search(command):
+        return None
+    try:
+        segments = lex(command)
+    except ValueError:
+        return _DENY_STORE_KILL if re.search(r"\b(pkill|killall)\b[^\n;|&]*\bkds_server\b(?![\w/.-])", command) \
+            else None
+    kills = any(w.text.rsplit("/", 1)[-1] in ("kill", "xargs") for seg in segments for w in seg[:3])
+    for seg in segments:
+        sel = _selects_store(seg)
+        if sel and (seg[0].text.rsplit("/", 1)[-1] in ("pkill", "killall") or kills):
+            return _DENY_STORE_KILL
+        for w in seg:                       # kill $(pgrep kds_server), kill "$(pidof kds_server)"
+            for text in (_substitutions(w.live) or []):
+                inner = store_kill_decision_inner(text)
+                if inner:
+                    return _DENY_STORE_KILL
+    return None
+
+
+def store_kill_decision_inner(text: str) -> bool:
+    try:
+        return any(_selects_store(seg) for seg in lex(text))
+    except ValueError:
+        return _STORE_NAME in text
+
+
 def bash_decision(command: str) -> Decision:
     cmd = " ".join(command.split())
     if _SECRET_READ.search(cmd):
         return Decision("deny", _SECRET_WHY)
     stripped = strip_heredoc_bodies(command)
     cmd = " ".join(stripped.split())
-    refused = push_decision(stripped)
+    refused = push_decision(stripped) or store_kill_decision(stripped)
     if refused is not None:
         return refused
     for rx, why in _ASK:
