@@ -109,6 +109,13 @@ def check_model(model: Optional[str]) -> str:
 
 MAX_AUTO_CONTINUES = 40
 
+# The largest single message the SDK reads from the claude CLI. Its default
+# is 1 MiB, and the CLI's answer to an Edit carries the whole file as it was:
+# an edit of ckdbs `src/server/command_dispatcher.cpp` (1,083,394 bytes on
+# 2026-12-02) ended run 1796145564166 with "JSON message exceeded maximum
+# buffer size". The bound is on one message, not on what is kept.
+CLI_MAX_BUFFER = int(os.environ.get("RUNNER_CLI_BUFFER_MB", "64")) * 1024 * 1024
+
 
 @dataclass
 class Limits:
@@ -608,6 +615,7 @@ class Executor:
             cli_path=self.cli_path,
             env=env,
             stderr=lambda line: self._stderr(run, line),
+            max_buffer_size=CLI_MAX_BUFFER,
         )
 
     async def _take_handoff(self, run: Run) -> None:

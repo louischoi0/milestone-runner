@@ -50,3 +50,17 @@ def test_shutdown_marks_active_runs_lost_with_the_reason():
     assert ex.closing is not None and run.state == "lost"
     f = [e for e in run.events if e["kind"] == "failure"][-1]
     assert f["cause"] == "runner restart" and "resume" in f["detail"] and f["stderr"] == ["line one"]
+
+
+def test_a_message_larger_than_the_sdk_default_is_read():
+    """The CLI's answer to an Edit of a file over 1 MiB is one message over
+    the SDK's default bound; the runner's sessions are opened with a larger
+    one (run 1796145564166 failed on it)."""
+    from claude_agent_sdk._internal.transport import subprocess_cli
+    from runner.executor import CLI_MAX_BUFFER
+    ex = Executor(NullStore(), Path("/nonexistent"), Limits(max_turns=1, max_budget_usd=1.0, max_wall_s=10))
+    run = Run(id=1, mkey="ZZ", mid="ZZ", sid="ALL", order_path="o.md", branch="wf-zz", worktree="/x", prompt="p",
+              started_at=datetime.now(timezone.utc))
+    opts = ex._options(run)
+    assert opts.max_buffer_size == CLI_MAX_BUFFER
+    assert CLI_MAX_BUFFER >= 32 * subprocess_cli._DEFAULT_MAX_BUFFER_SIZE

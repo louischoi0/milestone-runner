@@ -324,6 +324,7 @@ Worker (`~/.config/milestone-runner/worker-<queue>.env`, mode 0600, and the unit
 | `RUNNER_CKDBS_DIR` | `~/workspaces/ckdbs` | the ckdbs clone the worktrees are added to |
 | `RUNNER_ANTHROPIC_KEY_FILE` | `~/.config/milestone-runner/anthropic.key` | API billing on this host |
 | `RUNNER_MAX_TURNS`, `RUNNER_MAX_BUDGET_USD`, `RUNNER_MAX_WALL_S` | 300, 30, 14400 | limits per session |
+| `RUNNER_CLI_BUFFER_MB` | 64 | the largest single message read from the claude CLI, MiB. The SDK's default is 1, and the CLI's answer to an Edit carries the whole file: an edit of a file over 1 MiB ended the run (`unreadable output from the claude CLI`, 2026-12-02) |
 | `RUNNER_SESSION_MAX_S`, `RUNNER_SESSION_WAIT_S`, `RUNNER_MAX_SESSIONS` | 7200, 5400, 8 | a session older than 2 h is handed off to a new one; what is running then is waited for; sessions in a row on one job (`docs/session-handoff.md`) |
 | `RUNNER_STAGE_TEST_MIN`, `RUNNER_MILESTONE_TEST_MIN` | 25, 80 | the time budget for tests and measurements stated in every session's prompt, minutes per stage and per milestone |
 
