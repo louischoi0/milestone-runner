@@ -18,7 +18,8 @@ Environment: RUNNER_QUEUE (0), RUNNER_MAIN_URL (http://127.0.0.1:8740),
 RUNNER_WORKER_TOKEN (required; the same value main holds as
 RUNNER_WORKER_TOKEN_<queue>), RUNNER_WORKER_NAME (the host name),
 RUNNER_CKDBS_DIR, RUNNER_ANTHROPIC_KEY_FILE and the run limits
-(RUNNER_MAX_TURNS, RUNNER_MAX_BUDGET_USD, RUNNER_MAX_WALL_S).
+(RUNNER_MAX_TURNS, RUNNER_MAX_BUDGET_USD, RUNNER_MAX_WALL_S, RUNNER_SESSION_MAX_S,
+RUNNER_SESSION_WAIT_S, RUNNER_MAX_SESSIONS, RUNNER_STAGE_TEST_MIN, RUNNER_MILESTONE_TEST_MIN).
 """
 
 from __future__ import annotations
@@ -343,6 +344,8 @@ class Worker:
         self.ex.extra_env = {"RUNNER_URL": cfg.main_url, "RUNNER_MSYNC_TOKEN": wire.msync_token(cfg.token)}
         self.outbox.summaries = self._summaries
         self.loop = QueueLoop(RemoteQueue(self.link, self.outbox), self.ex, cfg.queue)
+        # A session handed off at its limit: the flow moves its item to the next run at once.
+        self.ex.on_handoff = lambda run, succ: self.loop.wake()
         self.connected = False
         self.refused: Optional[str] = None
         self._tasks: list[asyncio.Task] = []

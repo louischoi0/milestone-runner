@@ -15,6 +15,11 @@ Environment=RUNNER_MAIN_URL=http://127.0.0.1:8740
 Environment=RUNNER_CKDBS_DIR=%h/workspaces/ckdbs
 # Run limits per session (N3).
 Environment=RUNNER_MAX_TURNS=300 RUNNER_MAX_BUDGET_USD=30 RUNNER_MAX_WALL_S=14400
+# A session is handed off to a new one after 2 h; what is running then (a build, a test, a
+# measurement) is waited for, for at most 90 min; at most 8 sessions in a row on one job.
+Environment=RUNNER_SESSION_MAX_S=7200 RUNNER_SESSION_WAIT_S=5400 RUNNER_MAX_SESSIONS=8
+# Time budget for tests and measurements stated in every session's prompt: minutes per stage, per milestone.
+Environment=RUNNER_STAGE_TEST_MIN=25 RUNNER_MILESTONE_TEST_MIN=80
 # Claude Code sessions build and test ckdbs: they need its toolchain on PATH.
 Environment=PATH=%h/.local/bin:%h/.cargo/bin:/usr/local/bin:/usr/bin:/bin
 # RUNNER_WORKER_TOKEN=... (mode 0600): the value main holds as

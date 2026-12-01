@@ -323,6 +323,8 @@ Worker (`~/.config/milestone-runner/worker-<queue>.env`, mode 0600, and the unit
 | `RUNNER_CKDBS_DIR` | `~/workspaces/ckdbs` | the ckdbs clone the worktrees are added to |
 | `RUNNER_ANTHROPIC_KEY_FILE` | `~/.config/milestone-runner/anthropic.key` | API billing on this host |
 | `RUNNER_MAX_TURNS`, `RUNNER_MAX_BUDGET_USD`, `RUNNER_MAX_WALL_S` | 300, 30, 14400 | limits per session |
+| `RUNNER_SESSION_MAX_S`, `RUNNER_SESSION_WAIT_S`, `RUNNER_MAX_SESSIONS` | 7200, 5400, 8 | a session older than 2 h is handed off to a new one; what is running then is waited for; sessions in a row on one job (`docs/session-handoff.md`) |
+| `RUNNER_STAGE_TEST_MIN`, `RUNNER_MILESTONE_TEST_MIN` | 25, 80 | the time budget for tests and measurements stated in every session's prompt, minutes per stage and per milestone |
 
 Units: `deploy/systemd/milestone-runner.service` (main),
 `deploy/systemd/milestone-runner-worker@.service` (instance = queue).

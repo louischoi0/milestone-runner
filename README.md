@@ -45,6 +45,9 @@ Environment: `RUNNER_DATA_DIR` (default `~/bench-runs/orchestration/runtime`),
 
 Specification (processes, queue rules, the worker protocol, tokens, set-up of
 the other server): [`docs/work-queues-and-workers.md`](docs/work-queues-and-workers.md).
+A session older than 2 hours is handed off to a new one, and every session's
+prompt states the time budget for tests (25 minutes per stage, 80 per
+milestone): [`docs/session-handoff.md`](docs/session-handoff.md).
 
 There are two work queues. The **main process** (`runner serve`) exists once,
 on the main server: the web page, the store, the queues' state. It starts no

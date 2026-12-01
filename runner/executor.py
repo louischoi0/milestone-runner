@@ -15,6 +15,14 @@ process, on that worker's host (worker.py). There its `store`, `ms` and
 they are the kdbs store itself.
 Limits per run (N3): turns, cost, wall
 clock; exceeding one stops the turn and leaves the run waiting.
+
+A session is not kept past `Limits.session_max_s` (2 hours): the runner hands
+the work to a new session (docs/session-handoff.md). No command is cut for
+it: the session is told at the mark, and the CLI delivers that between two
+tool calls, so a build, a test or a measurement in flight ends first; the
+session itself waits for what it left running in the background and then
+writes the handoff, and a new run starts from the fixed prompt with that
+handoff attached.
 """
 
 from __future__ import annotations
@@ -42,17 +50,44 @@ RESUME_DEFAULT = ("Continue where you stopped: say in one line where you are (th
                   "what is left), then go on.")
 # A job that came out of the queue and went back in does not go on in its old
 # session: that session writes a handoff (nothing changed, nothing run), and a
-# new session starts from the fixed prompt with the handoff attached.
-HANDOFF_PROMPT = (
-    "The operator has put this milestone back in the work queue. A new session will take the work over from "
-    "you; this session does no more work. Do not change any file, branch or state and do not start any "
-    "command that does: read only, and only where needed to make the handoff exact. Write the handoff for "
+# new session starts from the fixed prompt with the handoff attached. A
+# session that reached the time limit per session is handed off the same way.
+HANDOFF_BODY = (
+    "Write the handoff for "
     "the next session, as plain text: the milestone and the stage you were on; what has landed (stage ids "
     "and commits on the work branch, what was merged or pushed); work in progress that is not committed "
     "(files in the worktree, scratch and data directories, with paths); measurements and results so far and "
-    "where they are recorded; decisions made and why, including any adopted under auto gate; what stopped or "
+    "where they are recorded; decisions made and why, including any adopted under auto gate; the operator's "
+    "instructions given in this session that still hold, in the operator's words; what stopped or "
     "blocked the run and why; open questions for the operator; and the next steps, in order. Be complete and "
     "specific; under 900 words. End the turn after the handoff.")
+HANDOFF_WHY = {
+    "requeue": "The operator has put this milestone back in the work queue.",
+    "rotation": "This session reached the runner's time limit per session.",
+}
+HANDOFF_PROMPT = (
+    "{why} A new session will take the work over from "
+    "you; this session does no more work. Do not change any file, branch or state and do not start any "
+    "command that does: read only, and only where needed to make the handoff exact. " + HANDOFF_BODY)
+# Sent to the live session at the time limit, while its turn runs: the CLI
+# delivers a prompt between two tool calls (measured, claude 2.1.333), so the
+# command in flight is not cut. It is the one place the old session may still
+# wait: for a build, a test or a measurement it started.
+HANDOFF_DONE = "HANDOFF COMPLETE"
+HANDOFF_WAITING = "HANDOFF WAITING"
+ROTATE_PROMPT = (
+    "NOTICE from the milestone runner (not the operator; nothing is wrong): this session has run for {age}, and "
+    "the limit per session is {limit}, so this milestone is handed over to a new session now. Stop here: "
+    "start no new step of the work and no new build, test or measurement, and from now on change no file, "
+    "branch or state. One exception: if a build, a test run or a measurement that you started is still "
+    "running - a background command included - let it finish and record its result where you would have "
+    "recorded it (the results file, the Stage log, msync).{running} Wait for it inside this turn if you can; if "
+    "you must end the turn to wait, end it with the single line `" + HANDOFF_WAITING + ": <what you wait "
+    "for>` and you are woken when it ends. When nothing of yours is running any more: " + HANDOFF_BODY +
+    " The handoff's last line is `" + HANDOFF_DONE + "`.")
+HANDOFF_SETTLE_S = 20.0         # a turn ended without the handoff: this long for the next turn to begin
+HANDOFF_TURN_MIN_S = 600.0      # the handoff's least time, whatever waiting came before it
+HANDOFF_MIN_CHARS = 200         # less text than this is no handoff: it is taken by resuming the session
 HANDOFF_MAX_TURNS = 15
 HANDOFF_MAX_BUDGET_USD = 3.0
 ACTIVE_STATES = ("starting", "running", "waiting", "interrupted", "idle")
@@ -80,6 +115,18 @@ class Limits:
     max_turns: int = 300
     max_budget_usd: float = 30.0
     max_wall_s: int = 4 * 3600
+    # A session older than this is handed off to a new one; 0 = never.
+    session_max_s: int = 2 * 3600
+    # At most this long after the mark for what is in flight to end (a build,
+    # a test, a measurement); then the turn is interrupted anyway.
+    session_wait_s: int = 90 * 60
+    # Sessions in a row on one job; the last one is not handed off (it ends
+    # at the limits above). 0 = no cap.
+    max_sessions: int = 8
+    # Time budget for tests and measurements, stated in every session's
+    # prompt (operator, 2026-12-01): minutes per stage, per milestone.
+    stage_test_min: int = 25
+    milestone_test_min: int = 80
 
 
 @dataclass
@@ -109,6 +156,10 @@ class Run:
     resume_session: Optional[str] = None
     handoff_from: Optional[int] = None       # the run whose session writes the handoff
     handoff_session: Optional[str] = None
+    handoff_reason: str = "requeue"          # why the old session hands off: HANDOFF_WHY
+    handoff_text: str = ""                   # the handoff, when the old session already wrote it
+    note: str = ""                           # the operator's note this run was started with
+    generation: int = 0                      # sessions before this one on the same job (handoffs at the limit)
     session_id: Optional[str] = None
     state: str = "starting"
     outcome: Optional[str] = None
@@ -130,6 +181,21 @@ class Run:
     last_error: Optional[str] = None
     stderr_tail: deque = field(default_factory=lambda: deque(maxlen=STDERR_KEEP))
     queue: int = 0                       # the work queue whose worker runs it
+    # Handoff at the session limit (Executor._rotation).
+    inflight: dict = field(default_factory=dict)     # tool use id -> (tool, what, started, monotonic)
+    background: dict = field(default_factory=dict)   # background task id -> what it is (the CLI's list)
+    turn_open: bool = False              # a turn is running in the session
+    turn_ended_at: float = 0.0
+    bg_changed_at: float = 0.0
+    rotate: Optional[str] = None         # due -> asked -> written | failed; "off" = not this session
+    rotate_since: float = 0.0
+    asked_at: float = 0.0
+    handoff_parts: list = field(default_factory=list)   # the text of the turn that is running, since the ask
+    last_parts: list = field(default_factory=list)      # ... of the last turn that ended without the handoff
+    carry: Optional[str] = None          # the operator's prompt that arrived at the handoff: the next session's
+    rotation: Optional[str] = None       # after the session: pending -> started | "failed: ..." (the queue reads it)
+    successor: Optional[int] = None      # the run that took the work over
+    poke: Optional[asyncio.Event] = None
 
     def summary(self) -> dict:
         return {
@@ -174,8 +240,30 @@ AUTO_CONTINUE = (
     "stopped on a failed gate, fix it and re-run the gate; if it cannot be fixed, end with the stop marker.")
 
 
+TEST_BUDGET_TXT = (
+    "Time budget for tests and measurements, by the operator's word of 2026-12-01: {stage} minutes per stage "
+    "and {milestone} minutes per milestone. These two figures replace the 20 minutes and the about 1 hour of "
+    "CLAUDE.md's rule \"A measurement has a time budget\"; the rest of that rule stands as written (building "
+    "is counted, a design that cannot fit is cut to what fits and the results file says what was cut, the "
+    "time a quiet gate holds a measurement is outside the budget).")
+
+
+def budget_text(limits: Optional["Limits"]) -> str:
+    lim = limits or Limits()
+    if lim.stage_test_min <= 0 or lim.milestone_test_min <= 0:
+        return ""               # no word from the runner: CLAUDE.md's figures hold
+    return TEST_BUDGET_TXT.format(stage=lim.stage_test_min, milestone=lim.milestone_test_min)
+
+
+def span_words(seconds: float) -> str:
+    """7200 -> "2 h", 7500 -> "2 h 5 min", 90 -> "2 min"."""
+    m = max(1, round(seconds / 60))
+    h, m = divmod(m, 60)
+    return " ".join(x for x in (f"{h} h" if h else "", f"{m} min" if m else "") if x)
+
+
 def build_prompt(mid: str, sid: str, order_path: str, worktree: str, branch: str, note: str,
-                 auto_gate: bool = False, run_id: int = 0) -> str:
+                 auto_gate: bool = False, run_id: int = 0, limits: Optional["Limits"] = None) -> str:
     """The fixed, short prompt of §3.5. The work order and CLAUDE.md carry
     everything else. `sid == ALL_STAGES` runs the whole milestone: every
     stage not yet landed, in the order's written order, as one
@@ -207,6 +295,8 @@ def build_prompt(mid: str, sid: str, order_path: str, worktree: str, branch: str
             "resolved. Merge into dev and push dev; never push main. " + PUSH_FALLBACK_TXT,
         ]
     lines.append(AUTO_GATE_ON.format(run=run_id) if auto_gate else AUTO_GATE_OFF)
+    if budget_text(limits):
+        lines.append(budget_text(limits))
     end = (f"`MILESTONE {mid} closed` when the close is done, or `MILESTONE {mid} stopped: <reason>`"
            if sid == ALL_STAGES else f"`STAGE {sid} landed`, or `STAGE {sid} stopped: <reason>`")
     lines.append("When you need the operator, write the question as plain text and end the turn; the answer "
@@ -225,6 +315,7 @@ class Executor:
         self.ids = None         # run and approval ids from the main process; None = this process issues them
         self.extra_env: dict[str, str] = {}     # added to every session's environment (msync's way to main)
         self.on_end = None      # called with the run when its session task ends
+        self.on_handoff = None  # called with (run, next run) when a session was handed off at its limit
         self.ckdbs = Path(ckdbs_dir)
         self.limits = limits
         self.cli_path = cli_path
@@ -350,7 +441,8 @@ class Executor:
                     resume_of: Optional[dict] = None, handoff_of: Optional[dict] = None,
                     auto_gate: bool = False,
                     model: Optional[str] = None, billing: Optional[str] = None,
-                    queue: Optional[int] = None) -> Run:
+                    queue: Optional[int] = None, handoff_text: str = "", handoff_reason: str = "requeue",
+                    generation: int = 0) -> Run:
         if queue is not None and int(queue) != self.queue:
             raise RuntimeError(f"this executor runs queue {self.queue}, not queue {queue}")
         model = check_model(model)
@@ -364,15 +456,20 @@ class Executor:
         if resume_of:
             prompt = note.strip() or RESUME_DEFAULT
             prompt += "\n" + (AUTO_GATE_ON.format(run=run_id) if auto_gate else AUTO_GATE_OFF)
+            if budget_text(self.limits):
+                prompt += "\n" + budget_text(self.limits)
         else:
-            prompt = build_prompt(mid, sid, order_path, str(wt), branch, note, auto_gate, run_id)
+            prompt = build_prompt(mid, sid, order_path, str(wt), branch, note, auto_gate, run_id, self.limits)
         run = Run(id=run_id, queue=self.queue, auto_gate=auto_gate, billing=billing, model=model, mkey=mkey, mid=mid, sid=sid, order_path=order_path,
                   branch=branch, worktree=str(wt), prompt=prompt, started_at=datetime.now(timezone.utc),
                   resumed_from=resume_of["id"] if resume_of else None,
                   resume_session=resume_of["session_id"] if resume_of else None,
                   handoff_from=handoff_of["id"] if handoff_of and not resume_of else None,
-                  handoff_session=handoff_of["session_id"] if handoff_of and not resume_of else None)
+                  handoff_session=handoff_of["session_id"] if handoff_of and not resume_of else None,
+                  handoff_text=handoff_text if handoff_of and not resume_of else "",
+                  handoff_reason=handoff_reason, note=note, generation=generation)
         run.commands = asyncio.Queue()
+        run.poke = asyncio.Event()
         await asyncio.to_thread(self.store.run_insert, {
             "id": run.id, "mkey": mkey, "sid": sid, "branch": branch, "worktree": str(wt), "prompt": prompt,
             "session_id": run.resume_session, "resumed_from": run.resumed_from or run.handoff_from,
@@ -518,27 +615,25 @@ class Executor:
         session's prompt carries it. A failed or empty handoff does not stop
         the run: the new session is told to rebuild the state itself."""
         from claude_agent_sdk import AssistantMessage, ClaudeSDKClient, ResultMessage, TextBlock
+        ask = HANDOFF_PROMPT.format(why=HANDOFF_WHY.get(run.handoff_reason, HANDOFF_WHY["requeue"]))
         await self._emit(run, "operator", text=f"(handoff from run {run.handoff_from}, session "
-                                               f"{run.handoff_session})\n" + HANDOFF_PROMPT, auto=True)
+                                               f"{run.handoff_session})\n" + ask, auto=True)
         texts: list[str] = []
         error = None
         try:
             opts = self._options(run, resume=run.handoff_session, max_turns=HANDOFF_MAX_TURNS,
                                  max_budget_usd=HANDOFF_MAX_BUDGET_USD)
             async with ClaudeSDKClient(options=opts) as client:
-                await self._set(run, state="running")
-                await client.query(HANDOFF_PROMPT)
+                await client.query(ask)
                 async for msg in client.receive_response():
                     if isinstance(msg, AssistantMessage) and not msg.parent_tool_use_id:
-                        for b in msg.content:
-                            if isinstance(b, TextBlock) and b.text.strip():
-                                texts.append(b.text.strip())
+                        texts += [b.text for b in msg.content if isinstance(b, TextBlock) and b.text.strip()]
                     elif isinstance(msg, ResultMessage):
-                        await self._emit(run, "system", subtype="handoff",
-                                         data={"message": f"handoff written: {msg.num_turns} turn(s), "
-                                                          f"${(msg.total_cost_usd or 0):.2f}"})
                         if msg.is_error:
                             error = "; ".join(msg.errors or []) or msg.subtype
+                        await self._emit(run, "system", subtype="handoff",
+                                         data={"message": f"handoff written: {msg.num_turns} turn(s), "
+                                                          f"${msg.total_cost_usd or 0:.2f}"})
         except asyncio.CancelledError:
             raise
         except Exception as e:
@@ -547,10 +642,14 @@ class Executor:
         handoff = texts[-1] if texts else ""
         if handoff:
             await self._emit(run, "text", text=handoff)
+        await self._attach_handoff(run, handoff, error)
+
+    async def _attach_handoff(self, run: Run, handoff: str, error: Optional[str] = None) -> None:
+        if handoff.strip():
             run.prompt += (f"\n\nHANDOFF from the previous session of this milestone (run {run.handoff_from}). "
                            "You are a new session taking its work over; the order, its Stage log and the work "
                            "branch remain the record, and where they disagree with the handoff, they win.\n"
-                           "<handoff>\n" + handoff + "\n</handoff>")
+                           "<handoff>\n" + handoff.strip() + "\n</handoff>")
         else:
             await self._emit(run, "error", text=f"handoff from run {run.handoff_from} not written: {error or 'empty'}")
             run.prompt += (f"\n\nThe previous session of this milestone (run {run.handoff_from}) could not write a "
@@ -616,17 +715,27 @@ class Executor:
                     await self._set(run, session_id=sid)
                 await self._emit(run, "system", subtype="init", model=msg.data.get("model"),
                                  cwd=msg.data.get("cwd"), tools=len(msg.data.get("tools") or []))
+                run.turn_open = True
             else:
+                if msg.subtype == "background_tasks_changed":
+                    run.background = {str(t.get("task_id")): str(t.get("description") or t.get("task_type") or "")
+                                      for t in (msg.data.get("tasks") or []) if isinstance(t, dict)}
+                    run.bg_changed_at = time.monotonic()
+                    self._poke(run)
                 await self._emit(run, "system", subtype=msg.subtype,
                                  data={k: v for k, v in msg.data.items() if k in ("message", "status", "content")})
         elif isinstance(msg, AssistantMessage):
+            run.turn_open = True
             if msg.error:
                 run.errors += 1
                 run.last_error = str(msg.error)
                 await self._emit(run, "error", text=str(msg.error))
             for b in msg.content:
                 if isinstance(b, TextBlock):
-                    if not msg.parent_tool_use_id:
+                    if not msg.parent_tool_use_id and run.rotate == "asked":
+                        if b.text.strip():      # the handoff turn: its text is the handoff, not the work's markers
+                            run.handoff_parts.append(b.text)
+                    elif not msg.parent_tool_use_id:
                         for kind, kw in self._markers(run, b.text):
                             await self._record(run, kind, **kw)
                     await self._emit(run, "text", text=b.text, sub=bool(msg.parent_tool_use_id))
@@ -634,12 +743,16 @@ class Executor:
                     if b.thinking:
                         await self._emit(run, "thinking", text=b.thinking)
                 elif isinstance(b, ToolUseBlock):
-                    await self._emit(run, "tool", id=b.id, name=b.name, what=describe(b.name, b.input),
+                    what = describe(b.name, b.input)
+                    run.inflight[b.id] = (b.name, what, time.monotonic())
+                    await self._emit(run, "tool", id=b.id, name=b.name, what=what,
                                      input=b.input, sub=bool(msg.parent_tool_use_id))
         elif isinstance(msg, UserMessage):
             if isinstance(msg.content, list):
                 for b in msg.content:
                     if isinstance(b, ToolResultBlock):
+                        run.inflight.pop(b.tool_use_id, None)
+                        self._poke(run)
                         content = b.content
                         if isinstance(content, list):
                             content = "\n".join(str(c.get("text", c)) if isinstance(c, dict) else str(c)
@@ -658,6 +771,22 @@ class Executor:
                              cost=msg.total_cost_usd, turns=msg.num_turns, duration_ms=msg.duration_ms,
                              is_error=msg.is_error, result=(msg.result or "")[:4000],
                              denials=len(msg.permission_denials or []))
+            run.inflight.clear()
+            run.turn_open, run.turn_ended_at = False, time.monotonic()
+            if run.rotate == "asked":
+                # A turn ended after the handoff was asked for. With the closing line it is the
+                # handoff; without, the session waits for what it left running, or this was the
+                # turn that ended as the ask was sent (_rotation decides, after a pause).
+                text = "\n\n".join(run.handoff_parts).strip()
+                run.last_parts, run.handoff_parts = run.handoff_parts, []
+                if HANDOFF_DONE in text:
+                    run.handoff_text = text.replace("`" + HANDOFF_DONE + "`", "").replace(HANDOFF_DONE, "").strip()
+                    run.rotate = "written"
+                await self._set(run, state="idle", cost=msg.total_cost_usd, turns=msg.num_turns,
+                                outcome="session limit: the handoff is written" if run.rotate == "written"
+                                else "session limit: waiting for the handoff")
+                self._poke(run)
+                return
             interrupted = (msg.terminal_reason or "").startswith("aborted")
             state = "interrupted" if interrupted else "idle"
             outcome = None
@@ -671,6 +800,7 @@ class Executor:
             await self._set(run, state=state, cost=msg.total_cost_usd, turns=msg.num_turns,
                             outcome=outcome or ("interrupted by the operator" if interrupted
                                                 else "turn ended; waiting for the operator"))
+            self._poke(run)
             if (run.auto_gate and not interrupted and not done and outcome is None
                     and run.auto_continues < MAX_AUTO_CONTINUES):
                 run.auto_continues += 1
@@ -680,18 +810,149 @@ class Executor:
                 await self._set(run, outcome=f"auto gate stopped after {MAX_AUTO_CONTINUES} automatic "
                                              "continues without the end marker; waiting for the operator")
 
+    # -- handoff at the session limit -----------------------------------------
+
+    @staticmethod
+    def _poke(run: Run) -> None:
+        if run.poke is not None:
+            run.poke.set()
+
+    async def _note(self, run: Run, message: str) -> None:
+        await self._emit(run, "system", subtype="handoff", data={"message": message})
+
+    async def _ask_handoff(self, run: Run, client, carry: Optional[str] = None) -> None:
+        """The live session is told to stop and hand off. Its turn may be
+        running: the CLI delivers the prompt after the tool call in flight."""
+        run.carry = carry
+        run.rotate, run.asked_at, run.handoff_parts, run.last_parts = "asked", time.monotonic(), [], []
+        running = [w for _, w, _ in run.inflight.values()] + [w for w in run.background.values() if w]
+        ask = ROTATE_PROMPT.format(
+            age=span_words((datetime.now(timezone.utc) - run.started_at).total_seconds()),
+            limit=span_words(self.limits.session_max_s),
+            running=(" By the runner's count these are running now: " + "; ".join(running)[:600] + ".")
+            if running else "")
+        await self._emit(run, "operator", text=ask, auto=True)
+        await self._set(run, state="running", outcome="session limit: the handoff is asked for")
+        run.turn_open = True
+        await client.query(ask)
+
+    async def _rotation(self, run: Run, client, mark: float) -> bool:
+        """One step of the handoff at the session limit; True when this
+        session's part is over and the loop is to be left.
+
+        due:   the mark is passed. A session whose turn is running is told
+               at once (_ask_handoff): the command in flight ends first. A
+               session between turns is not touched until its next turn
+               would start (_main's commands).
+        asked: the session lets its build, test or measurement end - in the
+               background too - and writes the handoff, closing it with
+               HANDOFF_DONE. A turn that ends without that line is not the
+               handoff: the session waits for something (its background
+               tasks are known from the CLI), or the turn ended as the ask
+               was sent and the next one begins at once.
+        The handoff has until session_wait_s after the mark. Then what is
+        still running is cut, and a handoff not written is taken by resuming
+        the session (the next run's _take_handoff).
+        """
+        lim, t = self.limits, time.monotonic()
+        if run.rotate == "off":
+            return False
+        if run.rotate is None:
+            if lim.session_max_s <= 0 or t < mark or run.finished_marker is not None:
+                return False
+            if 0 < lim.max_sessions <= run.generation + 1:
+                run.rotate = "off"
+                await self._note(run, f"session limit {span_words(lim.session_max_s)} reached, and this is session "
+                                      f"{run.generation + 1} of at most {lim.max_sessions} in a row on this job: "
+                                      "no handoff; it ends at its other limits")
+                return False
+            run.rotate, run.rotate_since = "due", t
+            busy = "; ".join([w for _, w, _ in run.inflight.values()] + [w for w in run.background.values() if w])
+            await self._note(run, f"session limit {span_words(lim.session_max_s)} reached: handing off to a new "
+                                  "session" + (f". Running now, and not cut: {busy[:300]}" if busy else ""))
+        if run.rotate == "due":
+            if run.finished_marker is not None:
+                run.rotate = "off"          # the work ended meanwhile: nothing to hand off
+            elif run.state == "running":
+                await self._ask_handoff(run, client)
+            return False                    # between turns, or held on an approval: nothing is asked yet
+        if run.rotate == "asked":
+            late = t > max(run.asked_at + HANDOFF_TURN_MIN_S, run.rotate_since + lim.session_wait_s)
+            if run.turn_open and not late:
+                return False
+            quiet = t - max(run.turn_ended_at, run.bg_changed_at, run.asked_at) >= HANDOFF_SETTLE_S
+            if not late and (run.background or not quiet):
+                return False                # it waits for what it left running, or its next turn is beginning
+            parts = run.handoff_parts if run.turn_open else run.last_parts
+            text = "\n\n".join(parts).strip()
+            if late:
+                busy = "; ".join([w for _, w, _ in run.inflight.values()] + [w for w in run.background.values() if w])
+                await self._note(run, f"no handoff {span_words(t - run.rotate_since)} after the session limit"
+                                      + (f"; still running, and cut now: {busy[:300]}" if busy else "")
+                                      + ": the session is closed")
+                if run.turn_open:
+                    try:
+                        await client.interrupt()
+                    except Exception:
+                        log.exception("run %s: interrupt at the handoff's deadline failed", run.id)
+            if len(text) >= HANDOFF_MIN_CHARS and HANDOFF_WAITING not in text[-300:]:
+                run.handoff_text, run.rotate = text, "written"      # a handoff without its closing line
+            else:
+                run.rotate = "failed"
+                await self._note(run, "this session wrote no handoff: the next run asks it again, by resuming it")
+        return run.rotate in ("written", "failed")
+
+    async def _hand_over(self, run: Run) -> None:
+        """The session is closed and its run ended: the next session starts,
+        with the handoff this one wrote, or, without one, by asking this
+        session for it again (resumed, read only)."""
+        note = run.note
+        if run.carry:
+            note = (note.strip() + "\n" if note.strip() else "") + (
+                "The operator's word that arrived as the previous session was handed off, not yet acted on: "
+                + run.carry.strip())
+        try:
+            succ = await self.start(mkey=run.mkey, mid=run.mid, sid=run.sid, order_path=run.order_path, note=note,
+                                    handoff_of={"id": run.id, "session_id": run.session_id},
+                                    handoff_text=run.handoff_text, handoff_reason="rotation",
+                                    auto_gate=run.auto_gate, model=run.model, billing=run.billing,
+                                    generation=run.generation + 1)
+        except Exception as e:
+            log.exception("run %s: the next session could not start", run.id)
+            run.errors += 1
+            run.last_error = f"{type(e).__name__}: {e}"
+            run.rotation = f"failed: the next session could not start: {run.last_error}"[:400]
+            await self._emit(run, "error", text=run.rotation)
+            await self._set(run, state="failed", outcome=f"session limit: handed off, but {run.rotation[8:]}"[:250])
+            return
+        run.successor, run.rotation = succ.id, "started"
+        await self._set(run, outcome=f"session limit {span_words(self.limits.session_max_s)}: "
+                                     f"handed off to run {succ.id}")
+        if self.on_handoff is not None:
+            try:
+                self.on_handoff(run, succ)
+            except Exception:
+                log.exception("run %s: handoff hook failed", run.id)
+
     async def _main(self, run: Run) -> None:
         from claude_agent_sdk import ClaudeSDKClient
         deadline = time.monotonic() + self.limits.max_wall_s
+        handed = recorded = False
         try:
-            if run.handoff_session:
+            if run.handoff_text.strip():
+                await self._emit(run, "text", text=f"(handoff written by run {run.handoff_from})\n" + run.handoff_text)
+                await self._attach_handoff(run, run.handoff_text)
+            elif run.handoff_session:
                 await self._take_handoff(run)
+            elif run.handoff_from:
+                await self._attach_handoff(run, "", "the previous run has no session to ask")
             await self._emit(run, "operator", text=run.prompt, first=True)
             await self._record(run, "session-start", branch=run.branch, worktree=run.worktree,
                                note=f"runner run {run.id}" + (" (auto gate)" if run.auto_gate else "")
                                + f", model {run.model or 'default'}")
             async with ClaudeSDKClient(options=self._options(run)) as client:
                 await self._set(run, state="running")
+                run.turn_open = True
                 await client.query(run.prompt)
 
                 async def reader():
@@ -699,7 +960,12 @@ class Executor:
                         await self._render(run, msg)
 
                 rd = asyncio.create_task(reader())
+                mark = time.monotonic() + self.limits.session_max_s
                 while True:
+                    if await self._rotation(run, client, mark):
+                        handed = True
+                        rd.cancel()
+                        break
                     timeout = deadline - time.monotonic()
                     if timeout <= 0:
                         await client.interrupt()
@@ -707,9 +973,21 @@ class Executor:
                                         outcome=f"wall-clock limit {self.limits.max_wall_s} s reached")
                         deadline = time.monotonic() + 10 ** 9
                         continue
+                    left = mark - time.monotonic()
+                    if run.rotate is None and self.limits.session_max_s > 0 and left > 0:
+                        timeout = min(timeout, 30, max(0.05, left))
+                    elif run.rotate == "asked" or (run.rotate == "due" and run.state == "running"):
+                        timeout = min(timeout, 1.0)     # a handoff is under way: its steps are timed
+                    else:
+                        timeout = min(timeout, 30)
                     get = asyncio.create_task(run.commands.get())
-                    done, _ = await asyncio.wait({get, rd}, timeout=min(timeout, 30),
+                    pk = asyncio.create_task(run.poke.wait())
+                    done, _ = await asyncio.wait({get, rd, pk}, timeout=timeout,
                                                  return_when=asyncio.FIRST_COMPLETED)
+                    if pk in done:
+                        run.poke.clear()
+                    else:
+                        pk.cancel()
                     if rd in done:
                         get.cancel()
                         exc = rd.exception()
@@ -720,6 +998,22 @@ class Executor:
                         get.cancel()
                         continue
                     cmd, arg = get.result()
+                    if (run.rotate == "due" and run.state in ("idle", "interrupted")
+                            and run.finished_marker is None
+                            and (cmd == "prompt" or (cmd == "auto" and run.auto_gate and run.state == "idle"))):
+                        # The next turn would start in a session past its limit: the handoff is asked
+                        # for instead, and the operator's prompt goes to the next session.
+                        if cmd == "prompt":
+                            await self._emit(run, "operator", text=arg)
+                            await self._note(run, "this session is past its limit: the prompt above goes to the "
+                                                  "next session, with this session's handoff")
+                        await self._ask_handoff(run, client, carry=arg if cmd == "prompt" else None)
+                        continue
+                    if run.rotate == "asked" and cmd in ("auto", "prompt"):
+                        if cmd == "prompt":         # a word during the handoff: the next session's too
+                            await self._emit(run, "operator", text=arg)
+                            run.carry = ((run.carry + "\n") if run.carry else "") + arg
+                        continue
                     if cmd == "auto":
                         if run.state != "idle" or not run.auto_gate:
                             continue          # the operator spoke or switched it off meanwhile
@@ -756,8 +1050,16 @@ class Executor:
                                 a.future.set_result((False, "run stopped"))
                         rd.cancel()
                         break
-            await self._set(run, state="stopped", ended_at=datetime.now(timezone.utc),
-                            outcome=run.outcome or "stopped by the operator")
+            if handed:
+                run.rotation = "pending"            # the queue's flow waits for the next session's run
+                await self._set(run, state="stopped", ended_at=datetime.now(timezone.utc),
+                                outcome=f"session limit {span_words(self.limits.session_max_s)}: handing off")
+                await self._record(run, "session-end", note=f"run {run.id} handed off at the session limit")
+                recorded = True
+                await self._hand_over(run)
+            else:
+                await self._set(run, state="stopped", ended_at=datetime.now(timezone.utc),
+                                outcome=run.outcome or "stopped by the operator")
         except asyncio.CancelledError:
             await self._set(run, state="lost", ended_at=datetime.now(timezone.utc),
                             outcome=self._restart_outcome() if self.closing
@@ -778,7 +1080,8 @@ class Executor:
             await self._failure(run, cause=cause, detail=detail, error=run.last_error, exit_code=code)
             await self._set(run, state="failed", ended_at=datetime.now(timezone.utc), outcome=f"{cause}: {detail}")
         finally:
-            await self._record(run, "session-end", note=f"run {run.state}: {run.outcome or ''}"[:250])
+            if not recorded:
+                await self._record(run, "session-end", note=f"run {run.state}: {run.outcome or ''}"[:250])
             for q in list(run.subscribers):
                 q.put_nowait(None)
             if self.on_end is not None:
@@ -827,4 +1130,9 @@ def limits_from_env() -> Limits:
         max_turns=int(os.environ.get("RUNNER_MAX_TURNS", "300")),
         max_budget_usd=float(os.environ.get("RUNNER_MAX_BUDGET_USD", "30")),
         max_wall_s=int(os.environ.get("RUNNER_MAX_WALL_S", str(4 * 3600))),
+        session_max_s=int(os.environ.get("RUNNER_SESSION_MAX_S", str(2 * 3600))),
+        session_wait_s=int(os.environ.get("RUNNER_SESSION_WAIT_S", str(90 * 60))),
+        max_sessions=int(os.environ.get("RUNNER_MAX_SESSIONS", "8")),
+        stage_test_min=int(os.environ.get("RUNNER_STAGE_TEST_MIN", "25")),
+        milestone_test_min=int(os.environ.get("RUNNER_MILESTONE_TEST_MIN", "80")),
     )

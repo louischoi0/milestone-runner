@@ -488,6 +488,19 @@ class QueueLoop:
             run = self.ex.active_for(item["mkey"])
             if run is not None:
                 await self.backend.item_update(item["id"], run_id=run.id)
+        while run is not None and getattr(run, "rotation", None):
+            # Its session reached the limit per session and was handed off
+            # (executor._hand_over): the item goes on with the next run.
+            if run.rotation == "started" and run.successor in self.ex.runs:
+                nxt = self.ex.runs[run.successor]
+                await self.backend.item_update(item["id"], run_id=nxt.id,
+                                               outcome=f"run {run.id} handed off to run {nxt.id} at the session limit")
+                item, run = {**item, "run_id": nxt.id}, nxt
+            elif run.rotation.startswith("failed"):
+                await self.backend.finish(item["id"], "failed", f"run {run.id}: {run.rotation[8:]}"[:400], True)
+                return
+            else:
+                return                      # the next session is being started
         if run is None:
             # Not in this process (a restart, or a start that never happened).
             f = {"state": "queued", "outcome": "its run is gone; it resumes"}
