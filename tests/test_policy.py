@@ -141,3 +141,154 @@ def test_heredoc_into_a_shell_or_interpreter_is_still_checked():
 def test_command_after_a_heredoc_is_still_checked():
     assert bash_decision("cat > a <<'EOF'\nx\nEOF\nsudo reboot").action == "ask"
     assert bash_decision("cat > a <<'EOF'\nx").action == "allow"      # unterminated: body still data
+
+
+# ---- the push rules, word by word (runs 2026-11-30 to 2026-12-01: 36 of 42 push commands refused) ----
+
+@pytest.mark.parametrize("cmd", [
+    "git push --no-verify origin dev",
+    "git push --no-verify -u origin wf-fq",
+    "git push -q origin HEAD:refs/heads/dev",
+    "git push origin refs/heads/wf-fq",
+])
+def test_a_flag_that_moves_nothing_does_not_refuse_a_dev_or_work_branch_push(cmd):
+    assert bash_decision(cmd).action == "allow"
+
+
+@pytest.mark.parametrize("cmd", [
+    "git push origin dev 2>&1 | tail -3",
+    "git push -u origin wf-fq 2>&1 | tail -3",
+    "git push origin dev > /tmp/push.log 2>&1",
+    "git push origin dev &> /tmp/push.log",
+    "timeout 60 git push --no-verify -u origin wf-fq 2>&1 | tail -3",
+    "git push origin dev\necho done",
+    "git push origin dev # the milestone's landing",
+])
+def test_a_redirection_a_pipe_or_a_following_line_does_not_refuse_the_push(cmd):
+    assert bash_decision(cmd).action == "allow"
+
+
+@pytest.mark.parametrize("cmd", [
+    'git push --no-verify origin "$merge":refs/heads/dev',            # rule-dev-branch.md, "a confirmed stage"
+    "git push origin 2d0bf0cedc56b85e09e70aa325047ab115ea0731:refs/heads/dev",
+    "git push origin HEAD:wf-fq",
+])
+def test_a_merge_commit_pushed_to_dev_by_its_id_is_allowed(cmd):
+    assert bash_decision(cmd).action == "allow"
+
+
+@pytest.mark.parametrize("cmd", [
+    "git push origin dev wf-dy",
+    '(git push origin HEAD:refs/heads/dev wf-ek:refs/heads/wf-ek > /tmp/wf-ek/push.log 2>&1; echo "exit=$?")',
+])
+def test_dev_and_the_work_branch_in_one_push_are_allowed(cmd):
+    assert bash_decision(cmd).action == "allow"
+
+
+def test_the_stage_merge_as_run_fq_wrote_it_is_allowed():
+    cmd = ('git fetch origin dev 2>&1 | tail -1; tree=$(git merge-tree --write-tree origin/dev HEAD) ; rc=$?; '
+           'echo "merge-tree rc=$rc tree=$(echo "$tree" | head -1)"; if [ $rc -eq 0 ]; then '
+           'merge=$(git commit-tree "$tree" -p origin/dev -p HEAD -m "Merge wf-fq at FQ-S1 into dev: templated '
+           'transactions registered and called (superblock 43)\n\nThe suite ran on wf-fq at f15887cb4."); '
+           'echo "merge=$merge"; echo "$merge" > /tmp/fq/dev-merge.sha; '
+           'timeout 60 git push --no-verify origin "$merge":refs/heads/dev 2>&1 | tail -4; '
+           'echo "push rc=${PIPESTATUS[0]}"; fi')
+    assert bash_decision(cmd).action == "allow"
+    assert bash_decision(cmd.replace("refs/heads/dev", "refs/heads/main")).action == "deny"
+
+
+@pytest.mark.parametrize("cmd", [
+    'msync FQ note --stage FQ-S1 --note "merged into local dev. Retry: git push origin dev." 2>&1 | tail -3',
+    'git commit -q -m "FQ-S1: the dev step - git push origin dev was refused"',
+    "git commit -m 'docs: a session never runs git push origin main'",
+    "cat >> log.md <<'EOF'\nRetry: git push origin feature-x\nEOF\ngit add -A",
+    'msync EY note --note "land record $(git rev-parse --short=9 HEAD)); git push origin dev refused" 2>&1 | tail -1',
+    'echo "dev=$(git rev-parse --short origin/dev)"; pgrep -fa "ctest|git push" | grep -v pgrep',
+    "git commit -m 'the close: `git push origin main` is the operator own'",       # single quotes run nothing
+])
+def test_a_push_named_inside_a_message_or_a_note_is_text(cmd):
+    assert bash_decision(cmd).action == "allow"
+
+
+@pytest.mark.parametrize("cmd", [
+    'bash -c "git push origin main"',
+    'echo "git push origin main" | sh',
+    'ssh host "git push origin main"',
+    'x="$(git push origin main)"',
+    'echo "done: $(git push origin feature-x)"',
+    'git commit -m "the close: `git push origin main` is the operator own"',      # backticks in double quotes run
+    'echo "$(echo "a b"; git push origin main)"',                                  # a quote nested in a substitution
+    "python3 - <<'EOF'\nimport os; os.system('git push origin feature-x')\nEOF",
+    'c="git push origin main"; $c',
+    "echo `git push origin main`",
+    "(git push origin main)",
+    "{ git push origin main; }",
+    "echo ok; msync note --note \"x\" && eval 'git push origin main'",
+])
+def test_quoted_text_that_can_run_is_still_judged_as_a_push(cmd):
+    assert bash_decision(cmd).action == "deny"
+
+
+@pytest.mark.parametrize("cmd", [
+    "git push origin HEAD:main 2>&1 | tail -3",
+    'git push --no-verify origin "$merge":refs/heads/main',
+    "git push origin dev main",
+    "git push origin dev # ok\ngit push origin main",
+])
+def test_a_push_to_main_is_refused_whatever_stands_around_it(cmd):
+    d = bash_decision(cmd)
+    assert d.action == "deny" and "main" in d.reason
+
+
+@pytest.mark.parametrize("cmd", [
+    "git push origin :wf-dy",                      # an empty source deletes
+    "git push -fu origin wf-dy",
+    "git push --no-verify origin +HEAD:dev",
+    "git push --prune origin dev",
+    "git push --force-if-includes origin dev",
+    "git push --mirror origin",
+])
+def test_deletes_and_forces_are_refused_in_every_spelling(cmd):
+    d = bash_decision(cmd)
+    assert d.action == "deny" and "rule 5" in d.reason
+
+
+@pytest.mark.parametrize("cmd", [
+    "git push origin main:dev",                    # main into dev is the operator's
+    "git push origin refs/heads/main:refs/heads/dev",
+    "git push upstream dev",
+    "git push origin",
+    "git push origin dev feature-x",
+    'git push origin "$branch"',
+    "git push --tags origin dev",
+    "git push --all origin",
+    "git push --receive-pack=/tmp/x origin dev",
+    "git push --repo=elsewhere origin dev",
+    "git push origin HEAD:feature-x 2>&1 | tail -3",
+])
+def test_every_other_push_is_denied_with_the_local_fallback(cmd):
+    d = bash_decision(cmd)
+    assert d.action == "deny" and "local" in d.reason
+
+
+def test_a_command_the_lexer_cannot_read_falls_back_to_the_stricter_text_rules():
+    assert bash_decision("git push origin 'unclosed").action == "deny"
+    assert bash_decision("echo 'unclosed; git push origin main").action == "deny"
+    assert bash_decision("git push origin dev; echo 'unclosed").action == "allow"    # what the text rules allowed
+    assert bash_decision("git push --no-verify origin dev; echo 'unclosed").action == "deny"   # stricter, not looser
+
+
+def test_lex_splits_commands_and_drops_redirections():
+    from runner.policy import lex
+    words = lambda c: [[w.text for w in seg] for seg in lex(c)]
+    assert words("a b && c | d; e\nf") == [["a", "b"], ["c"], ["d"], ["e"], ["f"]]
+    assert words('git push origin "$m":refs/heads/dev 2>&1 >/dev/null') == [["git", "push", "origin", "$m:refs/heads/dev"]]
+    assert words("echo 'a b' \"c d\" e\\ f # g") == [["echo", "a b", "c d", "e f"]]
+    assert words("x=$(git status)") == [["x=$"], ["git", "status"]]
+    with pytest.raises(ValueError):
+        lex('echo "open')
+
+
+def test_a_push_beside_a_held_command_still_waits_for_the_operator():
+    assert bash_decision("git push origin dev && sudo reboot").action == "ask"
+    assert bash_decision("git push origin dev 2>&1 | tail -3; git reset --hard HEAD").action == "ask"
