@@ -487,4 +487,5 @@ summary, label[for], label:has(> input[type="checkbox"]), label:has(> input[type
 #chat .chat-form textarea, #chat .chat-form select { background: transparent; border: 1px solid var(--line-strong); box-shadow: none; }
 #chat .chat-form textarea:focus, #chat .chat-form select:focus { background: transparent; border-color: var(--accent); }
 /* Board: a queue whose worker is not connected is one line of text, no box */
-.banner.worker-offline { background: none; border: 0; box-shadow: none; padding: 0; margin: var(--s4) 0; border-radius: 0; }
+.banner.worker-offline { background: none; border: 0; box-shadow: none; padding: 0; margin: 0; border-radius: 0; }
+.banner.worker-offline b, .banner.worker-offline span { margin: 0; padding: 0; }
