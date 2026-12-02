@@ -405,7 +405,9 @@ ul.list.compact li, ol.list.compact li { font-size: 0.9rem; line-height: 1.5; pa
 .copyline code { background: var(--sunken); }
 
 /* Board: "Out of the queue" — Show more, pager */
-.left-more { margin-top: var(--s2); }
+.left-more { display: inline-block; margin-top: var(--s2); font-size: 0.86rem; color: var(--accent); text-decoration: none; cursor: pointer; }
+.left-more:hover { text-decoration: underline; }
+.left-more[data-busy] { opacity: 0.5; cursor: progress; }
 .left-body.loading { opacity: .55; }
 .left-pager { display: flex; align-items: center; gap: var(--s2); margin-top: var(--s2); }
 

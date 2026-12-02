@@ -466,7 +466,7 @@ def test_out_of_the_queue_shows_two_then_pages_of_five_in_place():
     c = TestClient(create_app(cfg, Store2(), None, start_sync=False, scheduler=Sched()))
     sec = c.get("/").text.split('id="queue-left"')[1].split("</section>")[0]
     assert 'data-id="7"' in sec and 'data-id="6"' in sec and 'data-id="5"' not in sec     # 2 first, newest first
-    assert 'class="small left-more"' in sec and 'data-group="done"' in sec
+    assert 'class="left-more"' in sec and 'Show more →' in sec and 'data-group="done"' in sec
     p1 = c.get("/queue/left/done?page=1").text
     assert [f'data-id="{i}"' in p1 for i in (7, 6, 5, 4, 3, 2, 1)] == [True] * 5 + [False] * 2
     assert 'data-page="1" data-pages="2"' in p1 and "Page 1 of 2" in p1

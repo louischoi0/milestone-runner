@@ -83,7 +83,7 @@
   }
   left.addEventListener('click', function (ev) {
     var m = ev.target.closest('.left-more');
-    if (m) { m.disabled = true; load(m.dataset.group, 1).then(function () { m.disabled = false; }); return; }
+    if (m) { ev.preventDefault(); if (m.dataset.busy) return; m.dataset.busy = '1'; load(m.dataset.group, 1).then(function () { delete m.dataset.busy; }); return; }
     var pg = ev.target.closest('[data-pg]');
     if (!pg) return;
     var bar = pg.closest('.left-pager'), g = bar.dataset.group, n = Number(bar.dataset.page);

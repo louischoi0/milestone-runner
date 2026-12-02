@@ -153,7 +153,7 @@
     <div>
       <h3><span class="pill {{ 'q-done' if g == 'done' else ('q-failed' if g == 'pending' else 'q-removed') }}">{{ label }}</span> <span class="count">{{ left.total[g] if left.total is defined else left[g]|length }}</span></h3>
       {% if left[g] %}<div class="left-body" data-group="{{ g }}"><ul class="list compact">{% for i in left[g] %}{{ left_item(i) }}{% endfor %}</ul></div>
-      {% if left.total[g] > left[g]|length %}<button class="small left-more" type="button" data-group="{{ g }}">Show more</button>{% endif %}
+      {% if left.total[g] > left[g]|length %}<a href="#" class="left-more" role="button" data-group="{{ g }}">Show more →</a>{% endif %}
       {% else %}<p class="muted">{{ empty }}</p>{% endif %}
     </div>
     {% endfor %}
