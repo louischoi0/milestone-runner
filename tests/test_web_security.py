@@ -546,7 +546,8 @@ def test_board_has_a_progress_area_above_the_queue_cards():
     assert html.index('id="progress"') < html.index('id="scheduler"')
     sec = html.split('id="progress"')[1].split("</section>")[0]
     lines = [l for l in sec.split("<li>")[1:]]
-    assert len(lines) == 2 and "ZZ" in lines[0] and "YY" in lines[1] and "XX" not in sec     # running first, then queued
-    assert "running in renoir" in lines[0] and "stage ZZ-S4 open" in lines[0] and "4 of 5 stages landed" in lines[0]
-    assert "latest: landed ZZ-S3 at 12-02 01:25 UTC" in lines[0] and "session" not in lines[0]
-    assert "queued #1 in renoir" in lines[1]
+    assert len(lines) == 2 and "XX" not in sec
+    assert "ZZ" in lines[0] and "YY" in lines[1]                                  # newest record first
+    assert "12-02 01:25" in lines[0] and "tag-worker\">renoir<" in lines[0] and "tag-stage\">ZZ-S4<" in lines[0]
+    assert "running" not in sec and "stages landed" not in sec and "latest:" not in sec    # only time and tags
+    assert "tag-worker\">renoir<" in lines[1] and "tag-stage" not in lines[1] and "—" in lines[1]   # no record, no stage

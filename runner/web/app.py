@@ -343,38 +343,35 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
             "g": group, "items": items[(page - 1) * QUEUE_LEFT_PAGE:page * QUEUE_LEFT_PAGE],
             "page": page, "pages": pages, "total": len(items), "titles": titles})
 
-    EVENT_WORDS = {"stage-landed": "landed {stage}", "stage-started": "started {stage}",
-                   "stage-stopped": "stopped {stage}", "paused": "paused", "resumed": "resumed",
-                   "opened": "opened", "closed": "closed", "landed": "merged into {ref}",
-                   "pushed": "pushed {ref}", "note": "note", "status": "status {status}"}
     PROGRESS_MAX = 20
 
     def progress_lines(ms: list, qs: Optional[list], act: list) -> list:
-        """What has been done so far, one line of plain text per milestone that is in
-        progress, queued, or paused: where it is (running or queued in which queue),
-        its open stage, how many stages have landed, and its latest step."""
+        """One line per milestone that is in progress, queued, or paused: the time of its
+        latest record, the worker (queue name) it is on or last ran on, and its stage
+        (the open one, else the stage of the latest record). Newest first."""
         label = {s["queue"]: s["label"] for s in qs or []}
-        where: dict[str, str] = {}                  # mkey -> "running in renoir" | "queued #2 in gogh" | ...
-        order: dict[str, int] = {}
+        worker: dict[str, Optional[str]] = {}
         for r in act:                               # sessions open now
             q = getattr(r, "queue", 0)
-            where.setdefault(r.mkey, f"running in {label.get(q, 'queue ' + str(q))}")
-            order.setdefault(r.mkey, 0)
+            worker.setdefault(r.mkey, label.get(q, f"queue {q}"))
         for s in qs or []:
             if s["current"]:
-                where.setdefault(s["current"]["mkey"], f"running in {s['label']}")
-                order.setdefault(s["current"]["mkey"], 0)
-            for n, i in enumerate(s["queued"], start=1):
-                where.setdefault(i["mkey"], f"queued #{n} in {s['label']}")
-                order.setdefault(i["mkey"], 1)
-        for m in ms:
-            if m["eff_status"] == "paused":
-                where.setdefault(m["key"], "paused")
-                order.setdefault(m["key"], 2)
+                worker.setdefault(s["current"]["mkey"], s["label"])
+            for i in s["queued"]:
+                worker.setdefault(i["mkey"], s["label"])
+        paused = {m["key"] for m in ms if m["eff_status"] == "paused"} - set(worker)
+        if paused:                                  # a paused one: the queue of its latest queue item
+            try:
+                for i in sorted(store.queue_items(), key=lambda i: i["ended_at"] or i["added_at"], reverse=True):
+                    if i["mkey"] in paused and i["mkey"] not in worker:
+                        worker[i["mkey"]] = label.get(i.get("queue", 0))
+            except (StoreError, AttributeError):
+                pass
+            for k in paused:
+                worker.setdefault(k, None)
         by_key = {m["key"]: m for m in ms}
-        keys = sorted((k for k in where if k in by_key), key=lambda k: (order[k], k))[:PROGRESS_MAX]
         out = []
-        for k in keys:
+        for k in (k for k in worker if k in by_key):
             m = by_key[k]
             last = None
             try:
@@ -384,16 +381,12 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
                         break
             except (StoreError, AttributeError):
                 pass
-            parts = [where[k]]
-            parts.append(f"stage {m['stage_now']} open" if m.get("stage_now") else "no stage open")
-            if m.get("stages_planned"):
-                parts.append(f"{m['stages_landed']} of {m['stages_planned']} stages landed")
-            if last:
-                word = EVENT_WORDS.get(last["kind"], last["kind"]).format(
-                    stage=last.get("stage") or "", ref=last.get("ref") or "dev", status=last.get("status") or "")
-                parts.append(f"latest: {word.strip()}" + (f" at {last['at'].strftime('%m-%d %H:%M')} UTC" if last.get("at") else ""))
-            out.append({"mkey": k, "title": m["title"], "text": " · ".join(parts)})
-        return out
+            out.append({"mkey": k, "title": m["title"], "worker": worker[k],
+                        "stage": m.get("stage_now") or (last or {}).get("stage"),
+                        "at": (last or {}).get("at")})
+        out.sort(key=lambda r: r["mkey"])
+        out.sort(key=lambda r: r["at"].timestamp() if r["at"] else 0, reverse=True)
+        return out[:PROGRESS_MAX]
 
     @app.get("/", response_class=HTMLResponse)
     def board(request: Request):

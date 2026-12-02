@@ -26,10 +26,13 @@
 {% if scheds %}
 <section class="panel" id="progress">
   <div class="sched-head"><h2>Progress so far</h2>
-    <span class="muted small">one line per milestone in progress, queued or paused</span></div>
+    <span class="muted small">latest record per milestone in progress, queued or paused · times in UTC</span></div>
   {% if progress %}
   <ul class="progress-lines">
-    {% for p in progress %}<li><a class="mid" href="/m/{{ p.mkey }}">{{ p.mkey }}</a> <span class="muted">{{ p.title[:48] }}{{ "…" if p.title|length > 48 }}</span> — {{ p.text }}</li>{% endfor %}
+    {% for p in progress %}<li><time class="when">{{ p.at.strftime('%m-%d %H:%M') if p.at else '—' }}</time>
+      <a class="mid" href="/m/{{ p.mkey }}">{{ p.mkey }}</a> <span class="muted">{{ p.title[:48] }}{{ "…" if p.title|length > 48 }}</span>
+      {% if p.worker %}<span class="badge tag-worker">{{ p.worker }}</span>{% endif %}
+      {% if p.stage %}<span class="badge tag-stage">{{ p.stage }}</span>{% endif %}</li>{% endfor %}
   </ul>
   {% else %}<p class="muted">Nothing in progress, queued or paused.</p>{% endif %}
 </section>

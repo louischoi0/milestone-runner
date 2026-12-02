@@ -428,3 +428,5 @@ summary, label[for], label:has(> input[type="checkbox"]), label:has(> input[type
 .progress-lines { list-style: none; margin: 0; padding: 0; font-size: 0.88rem; }
 .progress-lines li { padding: var(--s2) 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
 .progress-lines li:first-child { border-top: 0; }
+.progress-lines li { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2) var(--s3); }
+.progress-lines .when { color: var(--muted); font-variant-numeric: tabular-nums; min-width: 6.5em; }
