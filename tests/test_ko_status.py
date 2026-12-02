@@ -43,3 +43,11 @@ def test_events_get_a_category_and_a_short_line():
     assert classify({"kind": "stage-unlanded", "stage": "GB-S4"})[0] == "폐기"
     h = [{"kind": "stage-started", "stage": "A"}, {"kind": "stage-landed", "stage": "A"}, {"kind": "opened"}, {"kind": "stage-started", "stage": "B"}]
     assert progress_counts(h) == [("구현", 2), ("검증됨", 1)]
+
+
+def test_a_note_tag_wins_over_the_keywords():
+    from runner.web.ko_status import classify
+    assert classify({"kind": "note", "note": "[verified] DY-R6 bar held: p99 8 ms"}) == ("검증됨", "DY-R6 bar held: p99 8 ms")
+    assert classify({"kind": "note", "note": "[refuted] measured p99 41 ms, bar 10"})[0] == "가설 반박됨"   # not 측정
+    assert classify({"kind": "stage-stopped", "stage": "X-S1", "note": "[discarded] approach dropped"}) == ("폐기", "X-S1 approach dropped")
+    assert classify({"kind": "note", "note": "[검증됨] x"})[0] == "메모"             # a translated tag is not read

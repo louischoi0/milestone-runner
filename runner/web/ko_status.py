@@ -109,11 +109,21 @@ def brief(note: Optional[str], n: int = 90) -> str:
     return s if len(s) <= n else s[: n - 1].rstrip() + "…"
 
 
+# The tag a session starts a note with (ckdbs rule-workflow-mode.md, "Note tags"): always English.
+TAGS = {"implemented": "구현", "improved": "개선", "measured": "측정", "error": "오류", "hypothesis": "가설",
+        "verified": "검증됨", "refuted": "가설 반박됨", "discarded": "폐기"}
+_TAG = re.compile(r"^\s*\[(" + "|".join(TAGS) + r")\]\s*")
+
+
 def classify(e: dict) -> tuple[str, str]:
     """(category, short text) for one status event. The category is a keyword reading of the event, not a record."""
     kind, note = e.get("kind", ""), e.get("note")
     stage = e.get("stage") or ""
     text = brief(note)
+    tag = _TAG.match(str(note or ""))
+    if tag and kind in ("note", "stage-stopped", "stage-landed", "stage-unlanded", "stage-started"):
+        body = brief(str(note)[tag.end():])
+        return TAGS[tag.group(1)], (f"{stage} " if stage else "") + body
     if kind == "stage-started":
         return "구현", f"{stage} 구현 시작"
     if kind == "stage-landed":
