@@ -42,7 +42,8 @@ CSP = ("default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self';
        "object-src 'none'")
 _EPOCH = datetime.min.replace(tzinfo=timezone.utc)
 ISSUE_TYPES = ("gap", "item", "parse", "store", "review", "gate")
-QUEUE_LEFT_MAX = 5     # newest items per group on the board; /queue lists all
+QUEUE_LEFT_FIRST = 2  # newest items per group of "Out of the queue" shown first on the board
+QUEUE_LEFT_PAGE = 5   # items per page once "Show more" is pressed (loaded in place; /queue lists all)
 CLOSED_GROUPS = ("closed", "closed-narrow", "closed-paper", "abandoned")
 
 
@@ -297,11 +298,11 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
 
     # -- W1 board ----------------------------------------------------------
 
-    def queue_left(qs: Optional[list]) -> Optional[dict]:
+    def left_all(qs: Optional[list]) -> Optional[dict]:
         """Milestones that went through the queue and came out of it: the
         latest finished item per (milestone, scope), unless that job is in the
         queue again. done -> finished; failed/stopped -> pending, waiting for
-        the operator; removed -> taken out by the operator."""
+        the operator; removed -> taken out by the operator. Newest first."""
         if not qs:
             return None
         inq = {(i["mkey"], i.get("scope")) for s in qs
@@ -310,17 +311,37 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
         rows.sort(key=lambda i: i["ended_at"] or i["added_at"], reverse=True)
         seen: set = set()
         out: dict[str, list] = {"done": [], "pending": [], "removed": []}
-        total = {g: 0 for g in out}
         for i in rows:
             k = (i["mkey"], i["scope"])
             if k in seen or k in inq:
                 continue
             seen.add(k)
             g = "done" if i["state"] == "done" else ("removed" if i["state"] == "removed" else "pending")
-            total[g] += 1
-            if len(out[g]) < QUEUE_LEFT_MAX:
-                out[g].append(i)
-        return {**out, "total": total}
+            out[g].append(i)
+        return out
+
+    def queue_left(qs: Optional[list]) -> Optional[dict]:
+        """The board's panel: the newest QUEUE_LEFT_FIRST of each group, and
+        each group's total."""
+        allg = left_all(qs)
+        if allg is None:
+            return None
+        return {**{g: v[:QUEUE_LEFT_FIRST] for g, v in allg.items()}, "total": {g: len(v) for g, v in allg.items()}}
+
+    @app.get("/queue/left/{group}", response_class=HTMLResponse)
+    def queue_left_page(request: Request, group: str, page: int = 1):
+        """One page (QUEUE_LEFT_PAGE items) of a group of "Out of the queue",
+        as an HTML fragment the board puts in place without leaving the page."""
+        if group not in ("done", "pending", "removed"):
+            raise HTTPException(404, "no such group")
+        items = (left_all(scheds()) or {}).get(group, [])
+        pages = max(1, -(-len(items) // QUEUE_LEFT_PAGE))
+        page = min(max(1, page), pages)
+        snap = snapshot()
+        titles = {m["key"]: m["title"] for m in store.milestones(snap["id"])}
+        return templates.TemplateResponse(request, "left_page.html", {
+            "g": group, "items": items[(page - 1) * QUEUE_LEFT_PAGE:page * QUEUE_LEFT_PAGE],
+            "page": page, "pages": pages, "total": len(items), "titles": titles})
 
     @app.get("/", response_class=HTMLResponse)
     def board(request: Request):

@@ -432,3 +432,38 @@ def test_board_and_queue_page_show_each_queue_with_its_own_pause():
     assert 'data-sched="resume"' in q1 and "worker is offline" in q1 and "XX" in q1
     j = c.get("/api/queue").json()
     assert [q["queue"] for q in j["queues"]] == [0, 1] and j["state"] == "running"   # queue 0 stays at the top level
+
+
+def test_out_of_the_queue_shows_two_then_pages_of_five_in_place():
+    import dataclasses
+    from datetime import datetime, timedelta, timezone
+    from runner import config as config_mod
+    from runner.web.app import create_app
+
+    t0 = datetime(2026, 11, 29, tzinfo=timezone.utc)
+    names = ["A%d" % n for n in range(7)]
+    rows = [{"id": n + 1, "mkey": k, "scope": "ALL", "state": "done", "added_at": t0,
+             "ended_at": t0 + timedelta(minutes=n), "run_id": n + 1, "outcome": None, "model": None}
+            for n, k in enumerate(names)]                       # A6 is the newest
+
+    class Sched:
+        def status(self):
+            return {"state": "waiting", "paused": False, "online": True, "last_tick": None, "current": None,
+                    "history": [], "queued": [], "waiting_on": None, "last_error": None}
+
+    class Store2(FakeStore):
+        def queue_items(self, states=None):
+            return [r for r in rows if states is None or r["state"] in states]
+
+    cfg = dataclasses.replace(config_mod.load(), api_key=None, web_host="127.0.0.1")
+    c = TestClient(create_app(cfg, Store2(), None, start_sync=False, scheduler=Sched()))
+    sec = c.get("/").text.split('id="queue-left"')[1].split("</section>")[0]
+    assert 'data-id="7"' in sec and 'data-id="6"' in sec and 'data-id="5"' not in sec     # 2 first, newest first
+    assert 'class="small left-more"' in sec and 'data-group="done"' in sec
+    p1 = c.get("/queue/left/done?page=1").text
+    assert [f'data-id="{i}"' in p1 for i in (7, 6, 5, 4, 3, 2, 1)] == [True] * 5 + [False] * 2
+    assert 'data-page="1" data-pages="2"' in p1 and "Page 1 of 2" in p1
+    p2 = c.get("/queue/left/done?page=2").text
+    assert [f'data-id="{i}"' in p2 for i in (2, 1, 3)] == [True, True, False] and "Next ›</button>" in p2
+    assert 'data-page="2"' in c.get("/queue/left/done?page=99").text          # clamped
+    assert c.get("/queue/left/nope").status_code == 404

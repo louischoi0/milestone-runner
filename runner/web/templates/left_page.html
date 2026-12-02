@@ -1,0 +1,8 @@
+{% from "left_macros.html" import left_item with context %}
+<ul class="list compact">{% for i in items %}{{ left_item(i) }}{% endfor %}</ul>
+<div class="left-pager" data-group="{{ g }}" data-page="{{ page }}" data-pages="{{ pages }}">
+  <button class="small" type="button" data-pg="prev"{% if page <= 1 %} disabled{% endif %}>‹ Prev</button>
+  <span class="muted small">Page {{ page }} of {{ pages }} · {{ total }} jobs</span>
+  <button class="small" type="button" data-pg="next"{% if page >= pages %} disabled{% endif %}>Next ›</button>
+  <button class="small" type="button" data-pg="less">Show less</button>
+</div>

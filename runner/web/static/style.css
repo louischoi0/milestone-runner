@@ -403,3 +403,8 @@ ul.list.compact li, ol.list.compact li { font-size: 0.9rem; line-height: 1.5; pa
 /* 5. code reads as text, not as a block of colour */
 :not(pre) > code { background: none; padding: 0; color: var(--ink-2); font-size: 0.88em; }
 .copyline code { background: var(--sunken); }
+
+/* Board: "Out of the queue" — Show more, pager */
+.left-more { margin-top: var(--s2); }
+.left-body.loading { opacity: .55; }
+.left-pager { display: flex; align-items: center; gap: var(--s2); margin-top: var(--s2); }

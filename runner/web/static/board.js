@@ -28,14 +28,43 @@
       }).catch(function (e) { reset(); say('Resume failed: ' + e, true); });
     };
   });
-  document.querySelectorAll('#queue-left [data-act="requeue"]').forEach(function (b) {
-    b.onclick = function () {
-      var id = b.closest('[data-id]').dataset.id;
-      b.disabled = true;
-      fetch('/api/queue/' + id + '/requeue', {method: 'POST', credentials: 'same-origin',
-        headers: {'Content-Type': 'application/json'}, body: '{}'}).then(function (r) {
-        return r.json().then(function (j) { if (!r.ok) { alert(j.error || r.status); b.disabled = false; return; } location.reload(); });
-      });
-    };
+  var left = document.getElementById('queue-left');
+  if (!left) return;
+  // "Queue again": delegated, so a job listed by a later "Show more" works too.
+  left.addEventListener('click', function (ev) {
+    var b = ev.target.closest('[data-act="requeue"]');
+    if (!b) return;
+    var id = b.closest('[data-id]').dataset.id;
+    b.disabled = true;
+    fetch('/api/queue/' + id + '/requeue', {method: 'POST', credentials: 'same-origin',
+      headers: {'Content-Type': 'application/json'}, body: '{}'}).then(function (r) {
+      return r.json().then(function (j) { if (!r.ok) { alert(j.error || r.status); b.disabled = false; return; } location.reload(); });
+    });
+  });
+  // "Out of the queue": 2 per group first; "Show more" loads pages of 5 in place, no navigation.
+  var first = {};      // group -> its first two items, as the page was served
+  function body(g) { return left.querySelector('.left-body[data-group="' + g + '"]'); }
+  function more(g) { return left.querySelector('.left-more[data-group="' + g + '"]'); }
+  function load(g, page) {
+    var box = body(g);
+    if (!(g in first)) first[g] = box.innerHTML;
+    box.classList.add('loading');
+    return fetch('/queue/left/' + g + '?page=' + page, {credentials: 'same-origin'}).then(function (r) {
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      return r.text();
+    }).then(function (html) {
+      box.innerHTML = html; more(g).hidden = true;
+    }).catch(function (e) {
+      box.insertAdjacentHTML('beforeend', '<p class="muted err">Could not load: ' + String(e).replace(/</g, '&lt;') + '</p>');
+    }).then(function () { box.classList.remove('loading'); });
+  }
+  left.addEventListener('click', function (ev) {
+    var m = ev.target.closest('.left-more');
+    if (m) { m.disabled = true; load(m.dataset.group, 1).then(function () { m.disabled = false; }); return; }
+    var pg = ev.target.closest('[data-pg]');
+    if (!pg) return;
+    var bar = pg.closest('.left-pager'), g = bar.dataset.group, n = Number(bar.dataset.page);
+    if (pg.dataset.pg === 'less') { body(g).innerHTML = first[g]; more(g).hidden = false; return; }
+    load(g, pg.dataset.pg === 'next' ? n + 1 : n - 1);
   });
 })();
