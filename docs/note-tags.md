@@ -1,7 +1,7 @@
 # Note tags
 
 A session's progress notes start with one kind tag, always English and lower case. The tag is
-what the milestone page reads to sort the status history and to count it (`runner/web/ko_status.py`).
+what the milestone page reads to sort the status history and to count it .
 The rule itself lives in the ckdbs repository, `docs/rules/rule-workflow-mode.md` ("Note tags");
 the runner tells every run the same list in its start prompt (`NOTE_TAGS_TXT` in `runner/executor.py`).
 
@@ -18,6 +18,9 @@ the runner tells every run the same list in its start prompt (`NOTE_TAGS_TXT` in
 | `[verified]` | 검증됨 | a hypothesis or bar that held |
 | `[refuted]` | 가설 반박됨 | a hypothesis or bar that missed |
 | `[discarded]` | 폐기 | work dropped or left unlanded |
+| `[opened]` | — | the milestone or a stage taken up |
+| `[paused]` | — | work set aside to be continued, and what it waits on |
+| `[stopped]` | — | work ended before its close, and why |
 
 A translated or re-spelled tag is not read: the note falls back to a keyword reading of its words, and the
 page marks that grouping as an inference. Events without a tag (older notes, the runner's own events) are
