@@ -136,3 +136,14 @@ def test_the_work_branch_wins_when_it_has_more_entries(tmp_path):
     assert any("refs/heads/wf-zz" in a[-1] or "refs/heads/wf-zz" in str(a) for a in seen)
     assert len(s.order_text(mirror, "a" * 40, "v/o.md", "ZZ")) == 3         # the second look does not fetch again
     assert len(seen) == 1
+
+
+def test_the_work_content_renders_entries_whose_items_key_is_a_dict_key():
+    """`e.items` in Jinja is the dict's method, not its "items" key: /m/GA answered 500 (2026-12-02)."""
+    from pathlib import Path
+    from jinja2 import Environment, FileSystemLoader
+    env = Environment(loader=FileSystemLoader(str(Path(__file__).resolve().parents[1] / "runner/web/templates")))
+    work = {"counts": [("measured", 1)], "waiting": 0, "failed": 0,
+            "entries": [{"entry": "GA-S1", "items": [{"kind": "measured", "text": "WAL -43%"}]}] * 5}
+    html = env.get_template("_work_content.html").render(work=work, m={"key": "GA"})
+    assert html.count("WAL -43%") == 5 and "Earlier work (1 more)" in html

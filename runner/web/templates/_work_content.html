@@ -2,12 +2,12 @@
   {% for k, n in work.counts %}<span class="cat k-{{ k }}">{{ k }} {{ n }}</span>{% endfor %}</p>{% endif %}
 {% for e in work.entries[:4] %}
 <div class="work-entry"><div class="work-head muted small">{{ e.entry }}</div>
-  <ul class="work-items">{% for it in e.items %}<li><span class="cat k-{{ it.kind }}">{{ it.kind }}</span> {{ it.text }}</li>{% endfor %}</ul></div>
+  <ul class="work-items">{% for it in e["items"] %}<li><span class="cat k-{{ it.kind }}">{{ it.kind }}</span> {{ it.text }}</li>{% endfor %}</ul></div>
 {% endfor %}
 {% if work.entries|length > 4 %}<details class="more-text"><summary>Earlier work ({{ work.entries|length - 4 }} more)</summary>
 {% for e in work.entries[4:] %}
 <div class="work-entry"><div class="work-head muted small">{{ e.entry }}</div>
-  <ul class="work-items">{% for it in e.items %}<li><span class="cat k-{{ it.kind }}">{{ it.kind }}</span> {{ it.text }}</li>{% endfor %}</ul></div>
+  <ul class="work-items">{% for it in e["items"] %}<li><span class="cat k-{{ it.kind }}">{{ it.kind }}</span> {{ it.text }}</li>{% endfor %}</ul></div>
 {% endfor %}</details>{% endif %}
 {% if work.waiting %}<p class="muted small" role="status">Summarising {{ work.waiting }} stage log entr{{ 'y' if work.waiting == 1 else 'ies' }}…</p>{% endif %}
 {% if work.failed %}<p class="muted small">{{ work.failed }} stage log entr{{ 'y' if work.failed == 1 else 'ies' }} could not be summarised yet; it is tried again when the page is opened.</p>{% endif %}
