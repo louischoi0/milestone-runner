@@ -31,8 +31,8 @@ from ..hub import Refused
 from .. import chat, wire
 from ..overview import overview as overview_of
 from ..msstate import EventError, MsState
-from .ko_status import classify as ko_classify, progress_counts as ko_counts
 from .publish import Publisher
+from .worksum import WorkSummarizer
 
 HERE = Path(__file__).parent
 log = logging.getLogger("runner.web")
@@ -77,7 +77,7 @@ def kst(value, fmt: str = "%m-%d %H:%M"):
 
 def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start_sync: bool = True,
                executor: Optional[Executor] = None, scheduler: Optional[Scheduler] = None,
-               publisher: Optional[Publisher] = None) -> FastAPI:
+               publisher: Optional[Publisher] = None, summarizer: Optional[WorkSummarizer] = None) -> FastAPI:
     if cfg.api_key is None and not cfg.web_is_loopback:
         raise RuntimeError("RUNNER_API_KEY is required when the web server binds a non-loopback "
                            "address (N5)")
@@ -482,6 +482,25 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
                 _ov_cache[k] = None
         return _ov_cache[k]
 
+    def work_view(key: str, snap: dict, m: dict) -> dict:
+        mirror = getattr(syncer, "mirror", None)
+        if mirror is None or not m.get("order_path"):
+            return {"entries": [], "waiting": 0, "failed": 0, "counts": []}
+        try:
+            entries = summarizer.order_text(mirror, snap["commit"], m["order_path"], key)
+            return summarizer.view(key, entries)
+        except Exception:
+            log.exception("work content of %s failed", key)
+            return {"entries": [], "waiting": 0, "failed": 1, "counts": []}
+
+    @app.get("/m/{key}/work", response_class=HTMLResponse)
+    def milestone_work(request: Request, key: str):
+        snap = snapshot()
+        m = store.milestone(snap["id"], key)
+        if m is None:
+            raise HTTPException(404, f"no milestone {key}")
+        return page(request, "_work_content.html", {"work": work_view(key, snap, m), "m": m})
+
     @app.get("/m/{key}", response_class=HTMLResponse)
     def milestone(request: Request, key: str):
         snap = snapshot()
@@ -505,9 +524,8 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
         nxt = next((s for s in stages if s["planned"] and not s["landed"]), None)
         active = executor.active_for(key) if executor else None
         queued = [i for i in store.queue_items(("queued", "running")) if i["mkey"] == key] if scheduler else []
-        hist = [dict(e, cat=c, brief=b) for e in state["history"] for c, b in [ko_classify(e)]]
         return page(request, "milestone.html", {
-            "hist": hist, "ko_counts": ko_counts(state["history"]),
+            "work": work_view(key, snap, m),
             "snap": snap, "m": m, "stages": stages, "items": items,
             "problems": [i for i in issues if i["type"] == "parse"], "gaps": gaps,
             "runs": runs, "active": active, "next_stage": nxt, "can_run": executor is not None,
@@ -1190,6 +1208,14 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
         from ..executor import default_cli_path
         publisher = Publisher(cfg.repo_url, cfg.data_dir, default_cli_path(),
                               busy_runs=lambda: len(executor.active_runs()) if executor else 0)
+
+    if summarizer is None:
+        from ..executor import default_cli_path as _cli
+        summarizer = WorkSummarizer(store, cfg.data_dir, _cli())
+
+    @app.on_event("startup")
+    async def _start_summarizer():
+        summarizer.start()
 
     @app.get("/api/publish/preview")
     async def api_publish_preview():

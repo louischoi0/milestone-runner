@@ -435,15 +435,21 @@ summary, label[for], label:has(> input[type="checkbox"]), label:has(> input[type
 .progress-lines .pl-text { flex: 1 1 24em; min-width: 0; }
 .progress-lines .pl-stage { font-family: var(--mono); font-size: 0.85em; color: var(--ink-2); margin: 0 var(--s2) 0 var(--s1); }
 
-/* Board: the assistant's input box */
-.chat-log { max-height: 26rem; overflow-y: auto; display: flex; flex-direction: column; gap: var(--s3); margin-bottom: var(--s3); }
-.chat-msg { border: 1px solid var(--line); border-radius: var(--r2); padding: var(--s3) var(--s4); }
-.chat-msg.chat-user { background: var(--accent-soft); }
-.chat-msg.chat-error { border-color: var(--err); }
-.chat-text { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 0.9rem; margin-top: var(--s1); }
-.chat-action { margin-top: var(--s2); padding: var(--s2) var(--s3); border: 1px dashed var(--line-strong); border-radius: var(--r2); font-size: 0.88rem; }
-.chat-action.chat-done { border-style: solid; border-color: var(--ok); }
-.chat-action.chat-failed { border-style: solid; border-color: var(--err); }
+/* Board: the assistant's input box: the same plain lines as Progress so far, no bubbles */
+#chat .sched-head > button:last-child { margin-left: auto; }
+.chat-log { max-height: 26rem; overflow-y: auto; font-size: 0.88rem; margin-bottom: var(--s4); }
+.chat-msg { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--s2) var(--s3); padding: var(--s2) 0; border-top: 1px solid var(--line); }
+.chat-msg:first-child { border-top: 0; }
+.chat-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--s2) var(--s3); flex: 0 0 auto; }
+.chat-head .when { color: var(--muted); font-variant-numeric: tabular-nums; min-width: 6.5em; }
+.chat-who { font-family: var(--mono); font-size: 0.85em; color: var(--ink-2); }
+.chat-user .chat-who { color: var(--accent); }
+.chat-body { flex: 1 1 24em; min-width: 0; }
+.chat-error .chat-text { color: var(--err); }
+.chat-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.chat-action { margin-top: var(--s2); padding: var(--s2) var(--s3); border: 1px solid var(--line); border-radius: var(--r2); }
+.chat-action.chat-done { border-left: 3px solid var(--ok); }
+.chat-action.chat-failed { border-left: 3px solid var(--err); }
 .chat-buttons { display: flex; gap: var(--s2); margin-top: var(--s2); }
 .chat-form textarea { width: 100%; box-sizing: border-box; resize: vertical; }
 .chat-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s3); margin-top: var(--s2); }
@@ -466,3 +472,11 @@ summary, label[for], label:has(> input[type="checkbox"]), label:has(> input[type
 .prog-counts .cat { margin-left: 4px; }
 .note-more { display: inline; }
 .note-more summary { cursor: pointer; display: inline; }
+
+.work-entry { margin: var(--s2) 0; }
+.work-head { margin-bottom: 2px; }
+.work-items { margin: 0; padding-left: 1.1rem; }
+.work-items li { margin: 2px 0; font-size: 0.9rem; overflow-wrap: anywhere; }
+.cat.k-improved, .cat.k-verified { background: #dff3e4; }
+.cat.k-refuted, .cat.k-error { background: #fbe3e1; }
+.cat.k-discarded { background: #ececec; }

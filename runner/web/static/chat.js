@@ -53,12 +53,16 @@
     if (!d.messages.length) log.appendChild(el('p', 'muted', d.assistant ? 'No messages yet.' : 'The assistant is not set up (RUNNER_ASSISTANT_TOKEN).'));
     d.messages.forEach(function (m) {
       var box = el('div', 'chat-msg chat-' + m.role + (m.state === 'error' ? ' chat-error' : ''));
-      var head = el('div', 'chat-head muted small', (m.role === 'user' ? 'You' : 'Assistant') + ' · ' + when(m.at) + (m.model ? ' · ' + m.model : ''));
+      var head = el('div', 'chat-head');
+      head.appendChild(el('time', 'when', when(m.at)));
+      head.appendChild(el('span', 'chat-who', m.role === 'user' ? 'You' : 'Assistant' + (m.model ? ' · ' + m.model : '')));
       box.appendChild(head);
-      if (m.role === 'assistant' && (m.state === 'pending' || (m.state === 'working' && !m.text))) box.appendChild(el('div', 'muted', 'Working…'));
-      else box.appendChild(el('div', 'chat-text', m.text));
-      if (m.state === 'working' && m.text) box.appendChild(el('div', 'muted small', 'still working…'));
-      (m.actions || []).forEach(function (a) { box.appendChild(action(m, a)); });
+      var body = el('div', 'chat-body');
+      if (m.role === 'assistant' && (m.state === 'pending' || (m.state === 'working' && !m.text))) body.appendChild(el('div', 'muted', 'Working…'));
+      else body.appendChild(el('div', 'chat-text', m.text));
+      if (m.state === 'working' && m.text) body.appendChild(el('div', 'muted small', 'still working…'));
+      (m.actions || []).forEach(function (a) { body.appendChild(action(m, a)); });
+      box.appendChild(body);
       log.appendChild(box);
     });
     if (near) log.scrollTop = log.scrollHeight;

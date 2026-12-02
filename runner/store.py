@@ -21,6 +21,7 @@ store's own build (each is recorded as an `issue` of type `store`):
 
 from __future__ import annotations
 
+import json
 import re
 import struct
 import threading
@@ -82,6 +83,9 @@ SCHEMA: dict[str, str] = {
     # actions: the answer's proposals as JSON (stage A2).
     # A cell is 16..4096 bytes wide and a row at most 8115 (found on v3.5.2), so a text is kept in two cells
     # (text, text2) and the proposals' JSON in a third.
+    # What a stage-log entry of a work order says about the engine, summarised in English; one row per entry text
+    # (hash). A cell is 16..4096 bytes wide and a row at most 8115.
+    "work_summary": "id int64, mkey varchar(16), entry varchar(160), hash varchar(16), at timestamp, items varchar(3800)",
     "chat_msg": "id int64, role varchar(16), text varchar(3200), text2 varchar(3200) NULL, model varchar(32) NULL, "
                 "state varchar(16), created_at timestamp, actions varchar(1400) NULL",
 }
@@ -308,7 +312,7 @@ class Store:
         return {r["name"] for r in self.query("SELECT name FROM sys.tables")}
 
     RUN_TABLES = ("run", "event", "approval", "queue_item", "scheduler", "ms_state", "ms_event", "ms_session",
-                  "chat_msg")
+                  "chat_msg", "work_summary")
 
     def ensure_schema(self) -> list[str]:
         have = self.tables()
@@ -655,6 +659,20 @@ class Store:
 
     def chat_messages(self) -> list[dict]:
         return self._chat_join(self.query("SELECT * FROM chat_msg ORDER BY id"))
+
+    def work_summaries(self, mkey: str) -> list[dict]:
+        rows = self.query("SELECT * FROM work_summary WHERE mkey = ? ORDER BY id", [p_text(mkey)])
+        for r in rows:
+            try:
+                r["items"] = json.loads(r["items"] or "[]")
+            except ValueError:
+                r["items"] = []
+        return rows
+
+    def work_summary_put(self, row: dict) -> None:
+        self.execute("INSERT INTO work_summary (id, mkey, entry, hash, at, items) VALUES (?, ?, ?, ?, ?, ?)",
+                     [p_int(row["id"]), p_text(row["mkey"]), p_text(row["entry"]), p_text(row["hash"]),
+                      p_ts(row["at"]), p_text(json.dumps(row["items"], ensure_ascii=False))])
 
     def chat_get(self, mid: int) -> Optional[dict]:
         rows = self._chat_join(self.query("SELECT * FROM chat_msg WHERE id = ?", [p_int(mid)]))
