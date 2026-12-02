@@ -85,6 +85,8 @@
   function render(ev) {
     if (ev.seq <= lastSeq) return;
     lastSeq = ev.seq;
+    // The runner's 4-minute heartbeat and a `NO CHANGE` answer are not shown; a PROGRESS answer is.
+    if (ev.heartbeat && (ev.kind === 'operator' || !/PROGRESS\s*\[/.test(ev.text || ''))) return;
     var li;
     switch (ev.kind) {
       case 'operator':

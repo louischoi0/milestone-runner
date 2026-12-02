@@ -49,16 +49,31 @@ How H-D4 and H-D5 are built (`runner/executor.py`):
 Operator, 2026-12-02: **H-D6** — the runner sends each session a heartbeat
 every 4 minutes that checks where the work stands, so the prompt cache is kept.
 
-How H-D6 is built: an idle session (its turn ended; it waits for the operator)
-is sent `HEARTBEAT_PROMPT` when `RUNNER_HEARTBEAT_S` (240; `0` = off) has
-passed since its last turn ended. The answer is one status line: during that
-turn every tool call is denied, its text is not read for markers, and the
-run's state and outcome stay the wait they were. A prompt or an auto-gate
-continue that arrives during it goes in after the answer. No heartbeat is
-sent while a turn runs (each model call of the turn reads the cache itself),
-during a handoff, or after the end marker. Not covered: a single tool call
-longer than 5 minutes (a build, the suite) inside a turn; the CLI is waiting
-on the tool, and no prompt reaches the model before it ends.
+Operator, 2026-12-02 (later): **H-D7** — the heartbeat is also the progress
+update; not every answer is shown on the web, only those with something
+important on the implementation and development side.
+
+How H-D6 and H-D7 are built (`RUNNER_HEARTBEAT_S`, 240; `0` = off):
+
+- Every session gets `HEARTBEAT_*_PROMPT` 4 minutes after its last turn ended
+  (idle) or after the last heartbeat or the turn's start (a turn running).
+  Not during a handoff, while an approval is waited for, or after the end
+  marker.
+- The answer is one line: `PROGRESS [tag] <what, with its figure or commit>`
+  when the engine work moved since the last heartbeat (tags: implemented,
+  improved, measured, benchmark, experiment, poc, error, hypothesis,
+  verified, refuted, discarded), else `NO CHANGE`.
+- A `PROGRESS` line is recorded once as a milestone note, source runner (the
+  milestone page's History). The heartbeat prompt and a `NO CHANGE` answer are
+  marked `heartbeat` and the run page does not show them.
+- Idle: during that turn every tool call is denied, its text is not read for
+  markers, and the run's state and outcome stay the wait they were; a prompt
+  that arrives meanwhile goes in after the answer.
+- Mid-turn: the CLI gives the heartbeat to the model after the tool call in
+  flight, and the work goes on after the answer. One unanswered heartbeat at a
+  time: a tool call longer than 4 minutes does not pile them up. A tool call
+  longer than 5 minutes (a build, the suite) still lets the cache expire;
+  no prompt reaches the model before it ends.
 
 CLA's readings, recorded as readings:
 

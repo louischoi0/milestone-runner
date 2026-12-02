@@ -719,7 +719,8 @@ def test_an_idle_session_gets_a_heartbeat_and_stays_idle(world):
     async def go():
         ex = world(session_max_s=0, heartbeat_s=0.3)
         run = await start(ex, auto_gate=False)
-        await until(lambda: run.heartbeats >= 2, timeout=3)
+        await until(lambda: Session.made and sum(q.startswith("HEARTBEAT") for _, q in Session.made[0].queries) >= 2,
+                    timeout=3)
         s = Session.made[0]
         beats = [q for _, q in s.queries if q.startswith("HEARTBEAT from the milestone runner")]
         assert len(beats) >= 2 and "no tool call" in beats[0]
@@ -730,22 +731,77 @@ def test_an_idle_session_gets_a_heartbeat_and_stays_idle(world):
     asyncio.run(go())
 
 
-def test_no_heartbeat_while_a_turn_runs_or_when_switched_off(world):
+def test_a_running_turn_gets_a_heartbeat_after_its_tool_call_and_goes_on(world):
     async def work(s):
+        for i in range(40):
+            await s.out.put(tool(f"t{i}", "make -j12"))
+            await asyncio.sleep(0.05)
+            await s.out.put(done(f"t{i}"))
         await s.think(30)
     Session.work = work
 
+    async def held(self):                   # the CLI holds it behind the tool call: no answer yet
+        await asyncio.sleep(30)
+
     async def go():
-        ex = world(session_max_s=0, heartbeat_s=0.2)
-        run = await start(ex)
-        await asyncio.sleep(0.7)
-        assert run.heartbeats == 0
+        ex = world(session_max_s=0, heartbeat_s=0.4)
+        Session._answer = held
+        try:
+            run = await start(ex)
+            await until(lambda: Session.made and any(q.startswith("HEARTBEAT") for _, q in Session.made[0].queries),
+                        timeout=3)
+            q = [q for _, q in Session.made[0].queries if q.startswith("HEARTBEAT")]
+            assert q and "continue exactly where you were" in q[0] and "PROGRESS [<tag>]" in q[0]
+            assert run.beat_pending and not run.heartbeat_open and run.state == "running"
+            await asyncio.sleep(0.9)
+            assert run.heartbeats == 1                  # unanswered: no second one piles up
+        finally:
+            Session._answer = ORIG_ANSWER
         await end(ex)
+    asyncio.run(go())
+
+
+def test_the_heartbeat_can_be_switched_off(world):
+    Session.work = staticmethod(lambda s: _wait_line(s))
+
+    async def go():
         ex = world(session_max_s=0, heartbeat_s=0)
-        Session.work = staticmethod(lambda s: _wait_line(s))
         run = await start(ex, auto_gate=False)
         await asyncio.sleep(0.6)
         assert run.heartbeats == 0
+        await end(ex)
+    asyncio.run(go())
+
+
+def test_progress_lines_become_milestone_notes_once_and_no_change_is_hidden(world):
+    Session.work = staticmethod(lambda s: _wait_line(s))
+    answers = iter(["PROGRESS [measured] WAL bytes per commit 412 -> 236 (-43%) at 64 clients",
+                    "**PROGRESS [measured] WAL bytes per commit 412 -> 236 (-43%) at 64 clients**",
+                    "NO CHANGE", "PROGRESS [opened] not a work tag", "PROGRESS [refuted] the page-split hypothesis"])
+
+    async def answer(self):
+        await self.out.put(say(next(answers, "NO CHANGE")))
+        await self.out.put(result())
+
+    async def go():
+        ex = world(session_max_s=0, heartbeat_s=0.15)
+        recorded = []
+
+        async def rec(run, kind, **kw):
+            recorded.append((kind, kw.get("note")))
+        ex._record = rec
+        Session._answer = answer
+        try:
+            run = await start(ex, auto_gate=False)
+            await until(lambda: run.heartbeats >= 6, timeout=4)
+        finally:
+            Session._answer = ORIG_ANSWER
+        notes_ = [n for k, n in recorded if k == "note"]
+        assert notes_ == ["[measured] WAL bytes per commit 412 -> 236 (-43%) at 64 clients",
+                          "[refuted] the page-split hypothesis"]
+        texts = [e for e in run.events if e["kind"] == "text"]
+        assert all(e.get("heartbeat") for e in texts[1:])          # heartbeat answers are marked
+        assert all(e.get("heartbeat") for e in run.events if e["kind"] == "operator" and not e.get("first"))
         await end(ex)
     asyncio.run(go())
 

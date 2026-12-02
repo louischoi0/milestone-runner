@@ -97,13 +97,28 @@ STAGE_PROMPT = (
     "build, a test run or a measurement that you started is still running - a background command "
     "included - let it finish and record its result where you would have recorded it.{running} When nothing "
     "of yours is running any more: " + HANDOFF_BODY + " The handoff's last line is `" + HANDOFF_DONE + "`.")
-# Sent to an idle session every Limits.heartbeat_s (4 minutes), so the prompt cache (5-minute life)
-# stays warm while it waits for the operator; its answer is one status line and nothing else.
+# Sent to every session every Limits.heartbeat_s (4 minutes): it keeps the prompt cache (5-minute life)
+# warm, and asks for progress. The answer is one line: `PROGRESS [tag] ...` when the engine work moved
+# since the last heartbeat, which the runner records as a milestone note (the web's History), or
+# `NO CHANGE`, which is not shown. Idle: nothing else in that turn. Mid-turn: the work goes on after it.
+PROGRESS_TAGS = ("implemented", "improved", "measured", "benchmark", "experiment", "poc", "error",
+                 "hypothesis", "verified", "refuted", "discarded")
+HEARTBEAT_ANSWER = (
+    "Answer with exactly one line. If the work moved since the last heartbeat at the level of the engine - "
+    "something implemented or improved, a measurement or benchmark result, a hypothesis formed, verified or "
+    "refuted, an approach discarded, an error found - write `PROGRESS [<tag>] <what, with its figure or "
+    "commit, under 200 characters>` with one tag of: " + " ".join(f"[{t}]" for t in PROGRESS_TAGS) + ". "
+    "Otherwise (only steps started, waiting, or nothing new) write `NO CHANGE`. Never repeat a progress line "
+    "already given, and write no STAGE or MILESTONE line in it.")
 HEARTBEAT_PROMPT = (
-    "HEARTBEAT from the milestone runner (not the operator; nothing is asked of you and nothing is wrong): "
-    "answer with one line of where the work stands - the stage, the last step done, what it waits for. Do "
-    "nothing else in this turn: no tool call, no change to any file, branch or state, and do not continue "
-    "the work. What you were waiting for, you still wait for.")
+    "HEARTBEAT from the milestone runner (not the operator; nothing is asked of you and nothing is wrong). "
+    + HEARTBEAT_ANSWER + " Do nothing else in this turn: no tool call, no change to any file, branch or "
+    "state, and do not continue the work. What you were waiting for, you still wait for.")
+HEARTBEAT_RUNNING_PROMPT = (
+    "HEARTBEAT from the milestone runner (not the operator; nothing is wrong, and this does not stop or "
+    "change your work). " + HEARTBEAT_ANSWER + " Then continue exactly where you were.")
+PROGRESS_LINE = re.compile(r"(?m)^[\s`*_>-]*PROGRESS\s*\[(" + "|".join(PROGRESS_TAGS) + r")\]\s*(.+?)[`*_\s]*$")
+NO_CHANGE = re.compile(r"^[\s`*_]*NO CHANGE[.\s`*_]*$")
 HANDOFF_SETTLE_S = 20.0         # a turn ended without the handoff: this long for the next turn to begin
 HANDOFF_TURN_MIN_S = 600.0      # the handoff's least time, whatever waiting came before it
 HANDOFF_MIN_CHARS = 200         # less text than this is no handoff: it is taken by resuming the session
@@ -228,6 +243,10 @@ class Run:
     stage_done: Optional[str] = None     # whole-milestone run: the stage this session landed
     heartbeat_open: bool = False         # the turn running is the runner's heartbeat (HEARTBEAT_PROMPT)
     heartbeats: int = 0
+    beat_at: float = 0.0                 # monotonic time of the last heartbeat sent
+    turn_started_at: float = 0.0         # monotonic time the running turn was started (by a query)
+    beat_pending: bool = False           # a mid-turn heartbeat not answered yet (a long tool call holds it)
+    progress_seen: set = field(default_factory=set)   # progress lines already recorded
     held: list = field(default_factory=list)     # commands that arrived during a heartbeat turn
     idle_outcome: Optional[str] = None   # the outcome shown before the heartbeat, shown again after it
     rotate_since: float = 0.0
@@ -615,6 +634,8 @@ class Executor:
         return ev
 
     async def _set(self, run: Run, **f: Any) -> None:
+        if f.get("state") == "running" and run.state != "running":
+            run.turn_started_at = time.monotonic()
         for k, v in f.items():
             setattr(run, k, v)
         try:
@@ -825,7 +846,12 @@ class Executor:
                     elif not msg.parent_tool_use_id and not run.heartbeat_open:
                         for kind, kw in self._markers(run, b.text):
                             await self._record(run, kind, **kw)
-                    await self._emit(run, "text", text=b.text, sub=bool(msg.parent_tool_use_id))
+                    if not msg.parent_tool_use_id and run.rotate != "asked":
+                        await self._progress(run, b.text)
+                        run.beat_pending = False
+                    quiet = run.heartbeat_open or (run.heartbeats > 0 and NO_CHANGE.match(b.text or "") is not None)
+                    await self._emit(run, "text", text=b.text, sub=bool(msg.parent_tool_use_id),
+                                     **({"heartbeat": True} if quiet else {}))
                 elif isinstance(b, ThinkingBlock):
                     if b.thinking:
                         await self._emit(run, "thinking", text=b.thinking)
@@ -860,6 +886,7 @@ class Executor:
                              denials=len(msg.permission_denials or []))
             run.inflight.clear()
             run.turn_open, run.turn_ended_at = False, time.monotonic()
+            run.beat_pending = False
             await self._cost_warning(run, msg.total_cost_usd)
             if run.heartbeat_open:
                 # The heartbeat's answer: the session waits as before; what arrived meanwhile goes on now.
@@ -952,18 +979,42 @@ class Executor:
         run.turn_open = True
         await client.query(ask)
 
+    async def _progress(self, run: Run, text: str) -> None:
+        """A `PROGRESS [tag] ...` line is recorded once as a milestone note: the web's History shows it."""
+        for tag, what in PROGRESS_LINE.findall(text or ""):
+            what = what.strip()
+            key = (tag, what.lower())
+            if not what or key in run.progress_seen:
+                continue
+            run.progress_seen.add(key)
+            await self._record(run, "note", note=f"[{tag}] {what}"[:480])
+
     def _heartbeat_due(self, run: Run) -> Optional[float]:
-        """Seconds until the next heartbeat of an idle session; None when none is to be sent:
-        switched off, a turn running, a handoff under way, the work finished."""
-        if (self.limits.heartbeat_s <= 0 or run.state != "idle" or run.turn_open or run.heartbeat_open
-                or run.rotate is not None or run.finished_marker is not None or run.stage_done
-                or not run.turn_ended_at):
+        """Seconds until the next heartbeat; None when none is to be sent: switched off, one
+        unanswered, a handoff under way, an approval waited for, the work finished.
+        Idle: counted from the last turn's end. A turn running: from the last heartbeat or the turn's start."""
+        if (self.limits.heartbeat_s <= 0 or run.heartbeat_open or run.beat_pending or run.rotate is not None
+                or run.finished_marker is not None or run.stage_done
+                or any(a.answer is None for a in run.approvals.values())):
             return None
-        return run.turn_ended_at + self.limits.heartbeat_s - time.monotonic()
+        if run.state == "idle" and not run.turn_open and run.turn_ended_at:
+            since = max(run.turn_ended_at, run.beat_at)
+        elif run.state == "running" and run.turn_open:
+            since = max(run.beat_at, run.turn_started_at)
+        else:
+            return None
+        return since + self.limits.heartbeat_s - time.monotonic()
 
     async def _heartbeat(self, run: Run, client) -> None:
-        run.heartbeat_open, run.idle_outcome = True, run.outcome
         run.heartbeats += 1
+        run.beat_at = time.monotonic()
+        if run.state == "running" and run.turn_open:
+            # Mid-turn: the CLI gives it to the model after the tool call in flight; the work goes on.
+            run.beat_pending = True
+            await self._emit(run, "operator", text=HEARTBEAT_RUNNING_PROMPT, auto=True, heartbeat=True)
+            await client.query(HEARTBEAT_RUNNING_PROMPT)
+            return
+        run.heartbeat_open, run.idle_outcome = True, run.outcome
         await self._emit(run, "operator", text=HEARTBEAT_PROMPT, auto=True, heartbeat=True)
         run.turn_open = True            # the run's state stays idle: it is still the wait it was in
         await client.query(HEARTBEAT_PROMPT)
