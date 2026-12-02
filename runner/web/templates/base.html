@@ -28,7 +28,8 @@
 {% if sync is not none %}<dialog id="publish-dlg" class="publish-dlg">
   <h2>dev → main 병합 및 푸시</h2>
   <div id="publish-body" class="publish-body" role="status" aria-live="polite">확인 중…</div>
-  <p class="muted small">origin/main에 푸시하면 되돌리기 어렵습니다. 아래 내용을 확인한 뒤 Confirm을 누르십시오.</p>
+  <pre id="publish-log" class="publish-log" hidden></pre>
+  <p id="publish-note" class="muted small">Confirm을 누르면 Claude 세션이 저장소 규칙(rule-dev-branch 8)에 따라 병합하고 origin/main에 푸시합니다. 푸시는 되돌리기 어렵습니다.</p>
   <div class="publish-actions"><button type="button" id="publish-cancel">Cancel</button><button type="button" id="publish-go" class="primary" disabled>Confirm</button></div>
 </dialog>{% endif %}
 <main>

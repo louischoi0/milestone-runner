@@ -461,3 +461,4 @@ summary, label[for], label:has(> input[type="checkbox"]), label:has(> input[type
 .publish-actions { display: flex; justify-content: flex-end; gap: var(--s2); margin-top: var(--s2); }
 .publish-actions button, .publish-actions button:hover { cursor: pointer; }
 .publish-actions button:disabled { cursor: not-allowed; opacity: 0.5; }
+.publish-log { max-height: 40vh; overflow: auto; margin: var(--s2) 0 0; padding: var(--s2); background: var(--sunken); font-size: 0.78rem; white-space: pre-wrap; overflow-wrap: anywhere; }

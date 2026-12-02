@@ -32,6 +32,7 @@ from .. import chat, wire
 from ..overview import overview as overview_of
 from ..msstate import EventError, MsState
 from .ko_status import explain as ko_explain
+from .publish import Publisher
 
 HERE = Path(__file__).parent
 log = logging.getLogger("runner.web")
@@ -75,7 +76,8 @@ def kst(value, fmt: str = "%m-%d %H:%M"):
 
 
 def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start_sync: bool = True,
-               executor: Optional[Executor] = None, scheduler: Optional[Scheduler] = None) -> FastAPI:
+               executor: Optional[Executor] = None, scheduler: Optional[Scheduler] = None,
+               publisher: Optional[Publisher] = None) -> FastAPI:
     if cfg.api_key is None and not cfg.web_is_loopback:
         raise RuntimeError("RUNNER_API_KEY is required when the web server binds a non-loopback "
                            "address (N5)")
@@ -1199,14 +1201,26 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
         last_forced[0] = now
         return syncer.run_once(force=force)
 
+    if publisher is None:
+        from ..executor import default_cli_path
+        publisher = Publisher(cfg.repo_url, cfg.data_dir, default_cli_path(),
+                              busy_runs=lambda: len(executor.active_runs()) if executor else 0)
+
     @app.get("/api/publish/preview")
-    def api_publish_preview():
-        """Header icon dialog: what publishing dev to main would do. Not connected to git yet."""
-        return {"can_publish": False, "lines": ["dev를 origin/main에 병합하고 푸시하는 기능은 아직 연결되지 않았습니다 (화면만 준비됨)."]}
+    async def api_publish_preview():
+        """Header icon dialog: what publishing dev to main would do (reads origin; changes nothing)."""
+        return await asyncio.to_thread(publisher.preview)
 
     @app.post("/api/publish")
-    def api_publish():
-        raise HTTPException(501, "publishing dev to main is not connected yet")
+    async def api_publish():
+        """Confirm: a Claude session merges dev into main under the repository's rule and pushes."""
+        if not await publisher.start():
+            raise HTTPException(409, "a publish is already running")
+        return {"ok": True}
+
+    @app.get("/api/publish/status")
+    def api_publish_status(since: int = 0):
+        return publisher.status(max(0, since))
 
     @app.post("/api/sync/new")
     def api_sync_new():
