@@ -79,7 +79,7 @@ p { margin: 0 0 var(--s3); }
 @keyframes sync-spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .sync-btn.busy svg { animation: none; opacity: 0.5; } }
 .logout { margin: 0 0 0 var(--s2); }
-.logout button { height: 30px; padding: 0 var(--s3); border: 0; background: none; color: var(--muted); box-shadow: none; }
+.logout button { width: 30px; height: 30px; padding: 0; display: inline-flex; align-items: center; justify-content: center; border: 0; background: none; color: var(--muted); box-shadow: none; cursor: pointer; }
 .logout button:hover { background: var(--sunken); color: var(--ink); }
 main { max-width: 1240px; margin: 0 auto; padding: var(--s5) var(--s5) var(--s7); }
 footer { max-width: 1240px; margin: 0 auto; padding: var(--s4) var(--s5) var(--s6); border-top: 1px solid var(--line);
