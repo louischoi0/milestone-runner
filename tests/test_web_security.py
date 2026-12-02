@@ -279,7 +279,7 @@ def test_board_shows_why_the_scheduler_is_paused_and_a_resume_button():
     get = lambda p: TestClient(create_app(cfg, FakeStore(), None, start_sync=False, scheduler=sched(p))).get("/").text
     html = get({"at": at, "by": "failure", "item": {"mkey": "EK", "state": "failed", "run_id": 77, "requeued": True}})
     ban = html.split('id="pause-banner"')[1].split('id="sched-resume"')[0]
-    assert "paused since 11-30 02:41 UTC" in ban and "EK" in ban and "run 77" in ban and "queued again" in ban
+    assert "paused since 11-30 11:41 KST" in ban and "EK" in ban and "run 77" in ban and "queued again" in ban
     assert "2 jobs waiting" in ban and "resumes run 77" in ban
     assert 'data-next="EK (resumes run 77)"' in html and "/static/board.js" in html
     assert 'id="sched-cancel"' in html and 'id="sched-msg"' in html
@@ -494,7 +494,7 @@ def test_queue_card_is_folded_to_one_line_with_show_more():
     html = TestClient(create_app(cfg, FakeStore(), None, start_sync=False, executor=Ex(), scheduler=Sched())).get("/").text
     card = html.split('id="scheduler"')[1].split("</section>")[0]
     line = card.split('id="sched-line"')[1].split('id="sched-fold"')[0]
-    assert "GB" in line and "running" in line and "since 01:16 UTC" in line
+    assert "GB" in line and "running" in line and "since 10:16 KST" in line
     assert "DY" in line and "FY" in line and 'aria-expanded="false"' in line and "Show more" not in card
     assert 'class="mid" href="/m/GB"' in line and 'class="mid" href="/m/DY"' in line      # a letter links to its milestone
     assert 'id="sched-fold" hidden' in card and "In progress <span" in card.split('id="sched-fold"')[1]
@@ -548,6 +548,22 @@ def test_board_has_a_progress_area_above_the_queue_cards():
     lines = [l for l in sec.split("<li>")[1:]]
     assert len(lines) == 2 and "XX" not in sec
     assert "ZZ" in lines[0] and "YY" in lines[1]                                  # newest record first
-    assert "12-02 01:25" in lines[0] and 'pl-stage">ZZ-S4<' in lines[0] and "Zed" in lines[0]    # name and stage as text
+    assert "12-02 10:25" in lines[0] and 'pl-stage">ZZ-S4<' in lines[0] and "Zed" in lines[0]    # name and stage as text
     assert "badge" not in sec and "renoir" not in sec and "times in UTC" not in sec and "latest record per" not in sec
     assert "pl-stage" not in lines[1] and "—" in lines[1] and "Why" in lines[1]    # no record, no stage
+
+
+def test_every_displayed_time_is_kst():
+    import re
+    from datetime import datetime, timezone
+    from pathlib import Path
+    from runner.web.app import kst
+    t = datetime(2026, 12, 2, 1, 16, 41, tzinfo=timezone.utc)
+    assert kst(t, "%Y-%m-%d %H:%M:%S") == "2026-12-02 10:16:41"
+    assert kst(datetime(2026, 12, 2, 20, 0), "%m-%d %H:%M") == "12-03 05:00"          # naive = UTC; the date rolls over
+    assert kst("2026-12-02T01:16:41+00:00", "%H:%M") == "10:16" and kst(None) == "" and kst("x") == "x"
+    web = Path(__file__).resolve().parent.parent / "runner" / "web"
+    for f in list((web / "templates").glob("*.html")) + [web / "static" / "run.js"]:
+        txt = f.read_text()
+        assert "UTC" not in txt, f.name                                              # no time is labelled UTC any more
+        assert not re.search(r"\.strftime\(", txt), f.name                          # none is formatted without the filter

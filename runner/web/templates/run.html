@@ -7,7 +7,7 @@
   <span id="autogate-badge" class="badge wait" {{ '' if r.auto_gate else 'hidden' }}>auto gate</span></h1>
 
 <dl class="facts">
-  <div><dt>started</dt><dd>{{ r.started_at.strftime('%Y-%m-%d %H:%M:%S') }} UTC</dd></div>
+  <div><dt>started</dt><dd>{{ r.started_at|kst('%Y-%m-%d %H:%M:%S') }} KST</dd></div>
   <div><dt>cost</dt><dd id="cost">{% if r.cost is not none %}${{ r.cost }}{% else %}—{% endif %}</dd></div>
   <div><dt>turns</dt><dd id="turns">{{ r.turns if r.turns is not none else '—' }}</dd></div>
   <div><dt>model</dt><dd id="model">{{ r.model_used or '—' }}{% if r.model %} <span class="muted">(asked: {{ r.model }})</span>{% else %} <span class="muted">(default)</span>{% endif %}</dd></div>
@@ -27,7 +27,7 @@
   <p><b id="failure-cause">{{ failure.cause if failure else '' }}</b></p>
   <p id="failure-detail">{{ failure.detail if failure else '' }}</p>
   <dl class="facts">
-    <div><dt>ended</dt><dd>{{ r.ended_at.strftime('%Y-%m-%d %H:%M:%S') ~ ' UTC' if r.ended_at else '—' }}</dd></div>
+    <div><dt>ended</dt><dd>{{ (r.ended_at|kst('%Y-%m-%d %H:%M:%S') ~ ' KST') if r.ended_at else '—' }}</dd></div>
     <div><dt>exit code</dt><dd id="failure-code">{{ failure.exit_code if failure and failure.exit_code is not none else '—' }}</dd></div>
     <div><dt>error</dt><dd><code id="failure-error">{{ (failure.error or '—') if failure else '' }}</code></dd></div>
   </dl>
@@ -72,7 +72,7 @@
     <span class="muted">continues session <code>{{ (r.session_id or '')[:8] }}…</code> in a new run — the session keeps everything it has done and read</span>
   </div>
   <p class="resume-from">This run ended <span class="pill run-{{ r.state }}">{{ r.state }}</span>
-    {% if r.ended_at %}at {{ r.ended_at.strftime('%m-%d %H:%M') }} UTC{% endif %}
+    {% if r.ended_at %}at {{ r.ended_at|kst('%m-%d %H:%M') }} KST{% endif %}
     {% if failure %}— {{ failure.cause }}{% elif r.outcome %}— {{ r.outcome[:140] }}{% endif %}</p>
 
   <form id="resume-form">

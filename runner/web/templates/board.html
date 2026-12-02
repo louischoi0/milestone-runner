@@ -28,7 +28,7 @@
   <div class="sched-head"><h2>Progress so far</h2></div>
   {% if progress %}
   <ul class="progress-lines">
-    {% for p in progress %}<li><time class="when">{{ p.at.strftime('%m-%d %H:%M') if p.at else '—' }}</time>
+    {% for p in progress %}<li><time class="when">{{ p.at|kst('%m-%d %H:%M') or '—' }}</time>
       <span class="pl-text"><a class="mid" href="/m/{{ p.mkey }}">{{ p.mkey }}</a>{% if p.stage %} <span class="pl-stage">{{ p.stage }}</span>{% endif %}
         <span class="pl-title">{{ p.title }}</span></span></li>{% endfor %}
   </ul>
@@ -48,13 +48,13 @@
     <span class="pill {{ 'ok' if sched.online else 'st-open' }}">{{ 'online' if sched.online else 'offline' }}</span>
     <span class="pill sched-{{ sched.state }}">{{ sched.state }}</span>
     {% if sched.worker %}<span class="muted small">worker {{ sched.worker }}</span>{% endif %}
-    {% if sched.last_tick %}<span class="muted small">checked {{ sched.last_tick.strftime('%H:%M:%S') }} UTC</span>{% endif %}
+    {% if sched.last_tick %}<span class="muted small">checked {{ sched.last_tick|kst('%H:%M:%S') }} KST</span>{% endif %}
     <a class="more" href="/queue#queue-{{ sched.queue }}">Queue page →</a>
   </div>
   {% if sched.last_error %}<p class="banner err">{{ sched.last_error }}</p>{% endif %}
   <div class="sched-line" id="sched-line{{ sfx }}" data-queue="{{ sched.queue }}" role="button" tabindex="0" aria-expanded="false" aria-controls="sched-fold{{ sfx }}" title="Click the card to unfold or fold it">
     <span class="sl-part"><b>In progress</b>
-      {% if mine %}{% for a in mine %}<a class="mid" href="/m/{{ a.mkey }}">{{ a.mkey }}</a> <span class="pill run-{{ a.state }}">{{ a.state }}</span>{% if a.started_at %} <span class="muted small">since {{ a.started_at[11:16] if a.started_at is string else a.started_at.strftime('%H:%M') }} UTC</span>{% endif %}{{ ', ' if not loop.last }}{% endfor %}
+      {% if mine %}{% for a in mine %}<a class="mid" href="/m/{{ a.mkey }}">{{ a.mkey }}</a> <span class="pill run-{{ a.state }}">{{ a.state }}</span>{% if a.started_at %} <span class="muted small">since {{ a.started_at|kst('%H:%M') }} KST</span>{% endif %}{{ ', ' if not loop.last }}{% endfor %}
       {% else %}<span class="muted">none</span>{% endif %}</span>
     <span class="sl-part"><b>Queued</b> <span class="count">{{ sched.queued|length }}</span>
       {% if sched.queued %}{% for i in sched.queued[:6] %}<a class="mid" href="/m/{{ i.mkey }}">{{ i.mkey }}</a>{{ ' ' if not loop.last }}{% endfor %}{% if sched.queued|length > 6 %} <span class="muted">+{{ sched.queued|length - 6 }}</span>{% endif %}{% endif %}</span>
@@ -65,7 +65,7 @@
   <div class="pause-banner" id="pause-banner{{ sfx }}" data-queue="{{ sched.queue }}" data-queued="{{ sched.queued|length }}"
        data-next="{{ (head.mkey ~ (' (resumes run ' ~ head.resume_of ~ ')' if head.resume_of else '')) if head else '' }}">
     <div class="pause-text">
-      <b>Scheduler paused{% if p and p.at %} since {{ p.at.strftime('%m-%d %H:%M') }} UTC{% endif %}</b>
+      <b>Scheduler paused{% if p and p.at %} since {{ p.at|kst('%m-%d %H:%M') }} KST{% endif %}</b>
       {% if p and p.item %}
         — <a class="mid" href="/m/{{ p.item.mkey }}">{{ p.item.mkey }}</a> {{ p.item.state }}{% if p.item.run_id %}
         (<a href="/runs/{{ p.item.run_id }}">run {{ p.item.run_id }}</a>){% endif %}{% if p.item.requeued %}, since queued again{% endif %}.
@@ -105,7 +105,7 @@
       <ul class="list compact">
         {% for x in ext_sessions %}
         <li><a class="mid" href="/m/{{ x.mkey }}">{{ x.mkey }}</a> <code>{{ x.branch or '' }}</code>
-          <span class="muted">session {{ x.session[:12] }} · last seen {{ x.last_seen.strftime('%m-%d %H:%M') }}</span></li>
+          <span class="muted">session {{ x.session[:12] }} · last seen {{ x.last_seen|kst('%m-%d %H:%M') }}</span></li>
         {% endfor %}
       </ul>
       {% endif %}

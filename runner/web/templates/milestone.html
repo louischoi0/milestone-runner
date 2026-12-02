@@ -52,7 +52,7 @@
   {% if state.status %}
   <p><span class="pill s-{{ state.status }}">{{ state.status }}</span>
     {% if state.stage %} · working on <b>{{ state.stage }}</b>{% endif %}
-    · {{ state.landed|length }} stage(s) landed · updated {{ state.updated_at[:16]|replace('T',' ') }} UTC by {{ state.source }}
+    · {{ state.landed|length }} stage(s) landed · updated {{ state.updated_at|kst('%Y-%m-%d %H:%M') }} KST by {{ state.source }}
     {% if m.md_status and m.md_status != state.status %}<span class="badge conflict">the md says {{ m.md_status }}</span>{% endif %}</p>
   {% if state.sessions %}
   <p>Open sessions: {% for x in state.sessions %}<code>{{ x.source }} {{ x.session[:16] }}</code>{{ ', ' if not loop.last }}{% endfor %}</p>
@@ -226,7 +226,7 @@
   <h3>Runs <span class="count">{{ runs|length }}</span></h3>
   <ul class="list compact">
     {% for r in runs %}
-    <li><a href="/runs/{{ r.id }}">{{ r.started_at.strftime('%m-%d %H:%M') }}</a>
+    <li><a href="/runs/{{ r.id }}">{{ r.started_at|kst('%m-%d %H:%M') }}</a>
       <span class="pill run-{{ r.state }}">{{ r.state }}</span>{% if r.auto_gate %} <span class="badge wait">auto gate</span>{% endif %}
       <span class="badge model">{{ r.model_used or r.model or 'default' }}</span>
       <span class="muted small">{{ 'whole' if r.sid == 'ALL' else r.sid }}{% if r.cost is not none %} · ${{ r.cost }}{% endif %}</span>

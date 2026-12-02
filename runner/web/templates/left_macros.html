@@ -4,7 +4,7 @@
   {% if i.state in ('failed', 'stopped') %}<span class="pill q-{{ i.state }}">{{ i.state }}</span>{% endif %}
   {% if i.queue %}<span class="badge">queue {{ i.queue }}</span>{% endif %}
   <span class="badge model">{{ i.model or 'default' }}</span>
-  {% if i.ended_at %}<span class="muted small">{{ i.ended_at.strftime('%m-%d %H:%M') }}</span>{% endif %}
+  {% if i.ended_at %}<span class="muted small">{{ i.ended_at|kst('%m-%d %H:%M') }}</span>{% endif %}
   {% if i.run_id %}<a href="/runs/{{ i.run_id }}">run →</a>{% endif %}
   {% if i.outcome %}<div class="muted small">{{ i.outcome[:120] }}</div>{% endif %}
   {% if i.state != 'done' %}<button class="small" data-act="requeue">Queue again</button>{% endif %}</li>

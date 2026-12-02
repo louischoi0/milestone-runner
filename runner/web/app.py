@@ -11,7 +11,7 @@ import logging
 import os
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from collections import defaultdict, deque
 from pathlib import Path
 from typing import Optional
@@ -56,6 +56,23 @@ def default_model() -> str:
         return "the CLI's default"
 
 
+KST = timezone(timedelta(hours=9))
+
+
+def kst(value, fmt: str = "%m-%d %H:%M"):
+    """A time as KST (UTC+9), for display. Takes a datetime (naive = UTC) or an ISO string; "" for None."""
+    if not value:
+        return ""
+    if isinstance(value, str):
+        try:
+            value = datetime.fromisoformat(value)
+        except ValueError:
+            return value
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(KST).strftime(fmt)
+
+
 def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start_sync: bool = True,
                executor: Optional[Executor] = None, scheduler: Optional[Scheduler] = None) -> FastAPI:
     if cfg.api_key is None and not cfg.web_is_loopback:
@@ -64,6 +81,7 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
     app = FastAPI(title="Milestone runner", docs_url=None, redoc_url=None, openapi_url=None)
     app.mount("/static", StaticFiles(directory=HERE / "static"), name="static")
     templates = Jinja2Templates(directory=HERE / "templates")
+    templates.env.filters["kst"] = kst
     templates.env.globals.update(github=cfg.github_web, branch=cfg.branch, model_aliases=MODEL_ALIASES,
                                  default_model=default_model())
     ms = MsState(store)

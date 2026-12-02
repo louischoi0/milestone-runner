@@ -30,9 +30,9 @@
 <footer>
   {% if snap %}
   <span>origin/{{ branch }} at <a href="{{ github }}/commit/{{ snap.commit }}"><code>{{ snap.commit|short }}</code></a></span>
-  <span>parsed {{ snap.parsed_at.strftime('%Y-%m-%d %H:%M:%S') }} UTC</span>
+  <span>parsed {{ snap.parsed_at|kst('%Y-%m-%d %H:%M:%S') }} KST</span>
   {% endif %}
-  {% if sync and sync.last_fetch_at %}<span>fetched {{ sync.last_fetch_at.strftime('%H:%M:%S') }} UTC</span>{% endif %}
+  {% if sync and sync.last_fetch_at %}<span>fetched {{ sync.last_fetch_at|kst('%H:%M:%S') }} KST</span>{% endif %}
   <span>store: kdbs v3.5.2</span>
 </footer>
 {% if snap %}<script src="/static/app.js" defer></script>{% endif %}

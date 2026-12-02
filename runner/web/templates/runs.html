@@ -10,7 +10,7 @@
   <tbody>
   {% for r in rows %}
   <tr>
-    <td><a href="/runs/{{ r.id }}">{{ r.started_at.strftime('%Y-%m-%d %H:%M') }}</a></td>
+    <td><a href="/runs/{{ r.id }}">{{ r.started_at|kst('%Y-%m-%d %H:%M') }}</a></td>
     <td>{{ r.queue|default(0) }}</td>
     <td><a href="/runs?m={{ r.mkey }}">{{ r.mkey }}</a></td>
     <td>{{ 'whole milestone' if r.sid == 'ALL' else r.sid }}</td>

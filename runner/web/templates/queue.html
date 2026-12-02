@@ -49,7 +49,7 @@
     <div class="issue-src muted">{{ scope(i) }}{% if i.auto_gate %} · <span class="badge wait">auto gate</span>{% endif %}
       · <span class="badge model">{{ i.model or 'default' }}</span>
       · <span class="badge {{ 'wait' if i.billing == 'api' else 'model' }}">{{ 'API key' if i.billing == 'api' else 'subscription' }}</span>
-      · added {{ i.added_at.strftime('%m-%d %H:%M') }}{% if i.resume_of %} · resumes run {{ i.resume_of }}{% endif %}
+      · added {{ i.added_at|kst('%m-%d %H:%M') }}{% if i.resume_of %} · resumes run {{ i.resume_of }}{% endif %}
       {% if i.note %} · note: {{ i.note[:80] }}{% endif %}{% if i.outcome %} · {{ i.outcome }}{% endif %}</div>
     <div class="buttons small">
       <button data-act="up" {{ 'disabled' if loop.first }}>↑</button>
@@ -100,7 +100,7 @@
     {% if scheds|length > 1 %}<span class="badge">queue {{ i.queue }}</span>{% endif %}
     <a class="mid" href="/m/{{ i.mkey }}">{{ i.mkey }}</a> {{ scope(i) }}
     {% if i.run_id %}· <a href="/runs/{{ i.run_id }}">run {{ i.run_id }}</a>{% endif %}
-    {% if i.ended_at %}· {{ i.ended_at.strftime('%m-%d %H:%M') }}{% endif %}
+    {% if i.ended_at %}· {{ i.ended_at|kst('%m-%d %H:%M') }}{% endif %}
     <span class="muted">{{ i.outcome or '' }}</span>
     {% if i.state in ('failed', 'stopped', 'removed') %}<button data-act="requeue">Queue again</button>{% endif %}</li>
   {% endfor %}

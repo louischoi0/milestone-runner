@@ -19,7 +19,9 @@
     return e;
   }
   function scroll() { if (follow.checked) window.scrollTo(0, document.body.scrollHeight); }
-  function time(ev) { return el('span', 'ts', (ev.ts || '').slice(11, 19)); }
+  var KST_FMT = new Intl.DateTimeFormat('en-GB', {timeZone: 'Asia/Seoul', hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit'});
+  function kstTime(ts) { var d = new Date(ts); return isNaN(d) ? (ts || '').slice(11, 19) : KST_FMT.format(d); }   // an event's time, in KST
+  function time(ev) { return el('span', 'ts', kstTime(ev.ts || '')); }
 
   function issue(kind, text) {
     issues += 1;
