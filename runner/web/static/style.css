@@ -440,6 +440,7 @@ summary, label[for], label:has(> input[type="checkbox"]), label:has(> input[type
 /* Board: the assistant's input box: the same plain lines as Progress so far, no bubbles */
 #chat .sched-head > button:last-child { margin-left: auto; }
 .chat-log { max-height: 26rem; overflow-y: auto; font-size: 0.88rem; margin-bottom: var(--s4); }
+.chat-log:empty { display: none; }
 .chat-msg { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--s2) var(--s3); padding: var(--s2) 0; border-top: 1px solid var(--line); }
 .chat-msg:first-child { border-top: 0; }
 .chat-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--s2) var(--s3); flex: 0 0 auto; }

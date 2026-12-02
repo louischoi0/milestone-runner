@@ -292,7 +292,7 @@ def span_words(seconds: float) -> str:
 
 NOTE_TAGS_TXT = ("Start every progress note you write (`msync <id> note`, a Stage log line) with exactly one tag, always in "
                  "English and lower case: [implemented] [improved] [measured] [benchmark] [experiment] [poc] [error] "
-                 "[hypothesis] [verified] [refuted] [discarded] [opened] [paused] [stopped]; the milestone page sorts the history by it (docs/rules/rule-workflow-mode.md, Note tags).")
+                 "[hypothesis] [verified] [refuted] [discarded] [opened] [paused] [stopped], whatever language the note is in (docs/rules/rule-workflow-mode.md, Note tags).")
 
 
 def build_prompt(mid: str, sid: str, order_path: str, worktree: str, branch: str, note: str,

@@ -50,7 +50,7 @@
   function render(d) {
     var near = log.scrollHeight - log.scrollTop - log.clientHeight < 60;
     log.textContent = '';
-    if (!d.messages.length) log.appendChild(el('p', 'muted', d.assistant ? 'No messages yet.' : 'The assistant is not set up (RUNNER_ASSISTANT_TOKEN).'));
+    if (!d.messages.length && !d.assistant) log.appendChild(el('p', 'muted', 'The assistant is not set up (RUNNER_ASSISTANT_TOKEN).'));
     d.messages.forEach(function (m) {
       var box = el('div', 'chat-msg chat-' + m.role + (m.state === 'error' ? ' chat-error' : ''));
       var head = el('div', 'chat-head');
