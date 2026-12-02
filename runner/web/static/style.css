@@ -430,3 +430,7 @@ summary, label[for], label:has(> input[type="checkbox"]), label:has(> input[type
 .progress-lines li:first-child { border-top: 0; }
 .progress-lines li { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2) var(--s3); }
 .progress-lines .when { color: var(--muted); font-variant-numeric: tabular-nums; min-width: 6.5em; }
+.progress-lines li { align-items: baseline; list-style: none; }
+.progress-lines li::marker { content: ""; }
+.progress-lines .pl-text { flex: 1 1 24em; min-width: 0; }
+.progress-lines .pl-stage { font-family: var(--mono); font-size: 0.85em; color: var(--ink-2); margin: 0 var(--s2) 0 var(--s1); }

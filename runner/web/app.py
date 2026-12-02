@@ -347,10 +347,10 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
 
     def progress_lines(ms: list, qs: Optional[list], act: list) -> list:
         """One line per milestone that is in progress, queued, or paused: the time of its
-        latest record, the worker (queue name) it is on or last ran on, and its stage
-        (the open one, else the stage of the latest record). Newest first."""
+        latest record, its name, and its stage (the open one, else the stage of the latest
+        record). Newest first."""
         label = {s["queue"]: s["label"] for s in qs or []}
-        worker: dict[str, Optional[str]] = {}
+        worker: dict[str, Optional[str]] = {}       # the milestones listed (value: the queue's name)
         for r in act:                               # sessions open now
             q = getattr(r, "queue", 0)
             worker.setdefault(r.mkey, label.get(q, f"queue {q}"))
@@ -359,16 +359,9 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
                 worker.setdefault(s["current"]["mkey"], s["label"])
             for i in s["queued"]:
                 worker.setdefault(i["mkey"], s["label"])
-        paused = {m["key"] for m in ms if m["eff_status"] == "paused"} - set(worker)
-        if paused:                                  # a paused one: the queue of its latest queue item
-            try:
-                for i in sorted(store.queue_items(), key=lambda i: i["ended_at"] or i["added_at"], reverse=True):
-                    if i["mkey"] in paused and i["mkey"] not in worker:
-                        worker[i["mkey"]] = label.get(i.get("queue", 0))
-            except (StoreError, AttributeError):
-                pass
-            for k in paused:
-                worker.setdefault(k, None)
+        for m in ms:                                # a paused one is listed too
+            if m["eff_status"] == "paused":
+                worker.setdefault(m["key"], None)
         by_key = {m["key"]: m for m in ms}
         out = []
         for k in (k for k in worker if k in by_key):
@@ -381,7 +374,7 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
                         break
             except (StoreError, AttributeError):
                 pass
-            out.append({"mkey": k, "title": m["title"], "worker": worker[k],
+            out.append({"mkey": k, "title": m["title"],
                         "stage": m.get("stage_now") or (last or {}).get("stage"),
                         "at": (last or {}).get("at")})
         out.sort(key=lambda r: r["mkey"])
