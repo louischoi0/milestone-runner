@@ -4,8 +4,8 @@ After=network-online.target milestone-runner.service
 
 [Service]
 WorkingDirectory=%h/workspaces/orchestration
-# The instance name is the queue: worker@0 on the main server, worker@1 on
-# the other server. The same commit as main must be checked out here: a
+# The instance name is the queue: worker@0 and worker@1 on the main server,
+# worker@2 on the other server. The same commit as main must be checked out here: a
 # worker running other code is refused by main.
 Environment=RUNNER_QUEUE=%i
 # Main, reached over TCP by the worker (main never connects to a worker). On
@@ -13,6 +13,8 @@ Environment=RUNNER_QUEUE=%i
 # the environment file to the address that reaches main.
 Environment=RUNNER_MAIN_URL=http://127.0.0.1:8740
 Environment=RUNNER_CKDBS_DIR=%h/workspaces/ckdbs
+# Workers on one host share this lock for measurements and builds (bin/mlock, N2).
+Environment=RUNNER_MEASURE_LOCK=%h/workspaces/orchestration/bin/mlock
 # Run limits per session (N3). The cost figure warns and stops nothing (operator, 2026-12-02).
 Environment=RUNNER_MAX_TURNS=300 RUNNER_COST_WARN_USD=30 RUNNER_MAX_WALL_S=14400
 # A session is handed off to a new one after 2 h; what is running then (a build, a test, a

@@ -1,0 +1,89 @@
+#!/usr/bin/env -S python3 -I
+"""mlock - keep a measurement's host quiet when several workers share it.
+
+Two workers (queues) run on the main server. A benchmark needs a quiet host
+(requirement N2), so a measurement and another queue's build or test must
+not overlap. mlock is the host-wide lock they take.
+
+  mlock measure -- <command...>   exclusive: waits until no build, test or
+                                  measurement of another session runs, and
+                                  holds off new ones while the command runs
+  mlock build   -- <command...>   shared: builds and tests run together,
+                                  never during a measurement
+
+The command runs as a child; its exit status is mlock's. Exit 75 = the lock
+was not obtained within --wait-s (default 1800), and the command did not run.
+The lock is a kernel flock: it ends with the command, or with the process if
+it is killed. A command that detaches leaves the lock.
+
+Environment: RUNNER_MLOCK_DIR (default ~/bench-runs/orchestration/mlock).
+
+The lock is advisory: only a command run through mlock takes part in it.
+"""
+import argparse
+import fcntl
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+POLL_S = 0.5
+
+
+def _lock(path: Path, how: int, deadline: float):
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    while True:
+        try:
+            fcntl.flock(fd, how | fcntl.LOCK_NB)
+            return fd
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                os.close(fd)
+                return None
+            time.sleep(POLL_S)
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog="mlock", description=__doc__.split("\n\n")[0])
+    ap.add_argument("mode", choices=("measure", "build"))
+    ap.add_argument("--wait-s", type=float, default=1800.0)
+    argv = list(sys.argv[1:] if argv is None else argv)
+    cmd = []
+    if "--" in argv:           # everything after the first `--` is the command, untouched
+        i = argv.index("--")
+        argv, cmd = argv[:i], argv[i + 1:]
+    a = ap.parse_args(argv)
+    if not cmd:
+        ap.error("no command")
+    d = Path(os.environ.get("RUNNER_MLOCK_DIR") or Path.home() / "bench-runs" / "orchestration" / "mlock")
+    d.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + a.wait_s
+    # `gate` orders the waiters (a measurement is not starved by builds that
+    # keep arriving); `host` is the lock itself.
+    if a.mode == "measure":
+        gate = _lock(d / "gate", fcntl.LOCK_EX, deadline)
+        host = _lock(d / "host", fcntl.LOCK_EX, deadline) if gate is not None else None
+        if host is not None:
+            os.close(gate)      # waiters may queue behind the measurement now; host is held
+            gate = None
+    else:
+        gate = _lock(d / "gate", fcntl.LOCK_SH, deadline)
+        host = _lock(d / "host", fcntl.LOCK_SH, deadline) if gate is not None else None
+        if gate is not None:
+            os.close(gate)
+            gate = None
+    if host is None:
+        if gate is not None:
+            os.close(gate)
+        print(f"mlock: the host was not free for a {a.mode} within {a.wait_s:.0f} s; the command did not run",
+              file=sys.stderr)
+        return 75
+    try:
+        return subprocess.call(cmd)
+    finally:
+        os.close(host)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

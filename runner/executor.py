@@ -139,6 +139,9 @@ class Limits:
     # prompt (operator, 2026-12-01): minutes per stage, per milestone.
     stage_test_min: int = 25
     milestone_test_min: int = 80
+    # Path of bin/mlock, the host lock several workers on one host share so
+    # that a measurement runs on a quiet host (N2); "" = none is stated.
+    measure_lock: str = ""
 
 
 @dataclass
@@ -261,11 +264,23 @@ TEST_BUDGET_TXT = (
     "time a quiet gate holds a measurement is outside the budget).")
 
 
+MEASURE_LOCK_TXT = (
+    "Another session of the runner may work on this host at the same time, and a measurement needs a quiet "
+    "host. Run every measurement or benchmark as `{lock} measure -- <command>`, and every build and every "
+    "test run as `{lock} build -- <command>`: a measurement then waits until no other session builds, tests "
+    "or measures, and holds the others off while it runs. A command that does not get the lock within 30 "
+    "minutes exits 75 without running: say so in the results file, and do not measure without the lock. "
+    "The time spent waiting for the lock is outside the time budget.")
+
+
 def budget_text(limits: Optional["Limits"]) -> str:
     lim = limits or Limits()
-    if lim.stage_test_min <= 0 or lim.milestone_test_min <= 0:
-        return ""               # no word from the runner: CLAUDE.md's figures hold
-    return TEST_BUDGET_TXT.format(stage=lim.stage_test_min, milestone=lim.milestone_test_min)
+    parts = []
+    if lim.stage_test_min > 0 and lim.milestone_test_min > 0:   # else no word from the runner: CLAUDE.md's figures hold
+        parts.append(TEST_BUDGET_TXT.format(stage=lim.stage_test_min, milestone=lim.milestone_test_min))
+    if lim.measure_lock:
+        parts.append(MEASURE_LOCK_TXT.format(lock=lim.measure_lock))
+    return " ".join(parts)
 
 
 def span_words(seconds: float) -> str:
@@ -428,8 +443,21 @@ class Executor:
         return "dev" if ts("refs/heads/dev") > ts("origin/dev") else "origin/dev"
 
     def prepare_worktree(self, mid: str) -> tuple[str, Path]:
+        """Workers on one host share one ckdbs clone: their fetches and
+        worktree adds take turns (a flock on a file in the clone's git dir)."""
         branch = f"wf-{mid.lower()}"
         wt = self.ckdbs / ".claude" / "worktrees" / branch
+        if (wt / ".git").exists():
+            return branch, wt
+        import fcntl
+        gd = self._git("rev-parse", "--git-common-dir")
+        lock = (self.ckdbs / gd.stdout.strip()) / "runner-prepare.lock" if gd.returncode == 0 else None
+        with open(lock, "a") if lock else open(os.devnull, "a") as lf:
+            if lock:
+                fcntl.flock(lf, fcntl.LOCK_EX)
+            return self._prepare_worktree_locked(branch, wt)
+
+    def _prepare_worktree_locked(self, branch: str, wt: Path) -> tuple[str, Path]:
         if (wt / ".git").exists():
             return branch, wt
         f = self._git("fetch", "-q", "origin", "dev")
@@ -1164,4 +1192,5 @@ def limits_from_env() -> Limits:
         max_sessions=int(os.environ.get("RUNNER_MAX_SESSIONS", "8")),
         stage_test_min=int(os.environ.get("RUNNER_STAGE_TEST_MIN", "25")),
         milestone_test_min=int(os.environ.get("RUNNER_MILESTONE_TEST_MIN", "80")),
+        measure_lock=os.environ.get("RUNNER_MEASURE_LOCK", ""),
     )

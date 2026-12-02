@@ -44,7 +44,7 @@ are `docs/milestone-runner-requirements.md` §7.
 | process | command | where | owns |
 |---|---|---|---|
 | main | `python -m runner serve` | main server, once | the web page and JSON API, the `origin/dev` sync, the only connection to the kdbs store, every queue's state, the ids, the workers' API |
-| worker | `python -m runner worker` | one per queue; queue 0's on the main server, queue 1's on the other server | that queue's flow, the ckdbs worktrees on its host, the Claude Code sessions, the tool policy's judgement |
+| worker | `python -m runner worker` | one per queue; queues 0 and 1 on the main server, queue 2 on the other server | that queue's flow, the ckdbs worktrees on its host, the Claude Code sessions, the tool policy's judgement |
 
 Rules:
 
@@ -310,7 +310,8 @@ Main (`~/.config/milestone-runner/web.env`, mode 0600, and the unit):
 | variable | default | meaning |
 |---|---|---|
 | `RUNNER_QUEUES` | 2 | number of queues (1..8) |
-| `RUNNER_QUEUE_LABELS` | `main server,server 1` | labels, comma separated |
+| `RUNNER_QUEUE_LABELS` | `main server,server 1` (deployed: `renoir,gogh,mone`) | labels, comma separated |
+| `RUNNER_MEASURE_LOCK` | — | worker: path of `bin/mlock`; stated in every session's prompt (§12) |
 | `RUNNER_WORKER_TOKEN_<n>` | — | queue n's token |
 
 Worker (`~/.config/milestone-runner/worker-<queue>.env`, mode 0600, and the unit):
@@ -339,7 +340,7 @@ Units: `deploy/systemd/milestone-runner.service` (main),
 ### 10.1 Main server
 
 ```sh
-# ~/.config/milestone-runner/web.env: RUNNER_WORKER_TOKEN_0, RUNNER_WORKER_TOKEN_1
+# ~/.config/milestone-runner/web.env: RUNNER_WORKER_TOKEN_0, _1, _2
 # ~/.config/milestone-runner/worker-0.env: RUNNER_WORKER_TOKEN=<queue 0's>
 ln -s ~/workspaces/orchestration/deploy/systemd/milestone-runner-worker@.service ~/.config/systemd/user/
 systemctl --user daemon-reload
@@ -351,7 +352,7 @@ A restart of the old single-process main ends its active session
 (resumable); worker 0 resumes it when it connects. From then on a restart of
 main ends none.
 
-### 10.2 The other server (queue 1)
+### 10.2 The other server (queue 2)
 
 Paths are fixed by the unit, relative to the home directory.
 
@@ -388,13 +389,13 @@ Paths are fixed by the unit, relative to the home directory.
    [Install]
    WantedBy=default.target
    ```
-   Any other path works by setting `RUNNER_MAIN_URL` in `worker-1.env`; over
+   Any other path works by setting `RUNNER_MAIN_URL` in `worker-2.env`; over
    an untrusted network it must be `https://`.
 4. **The token**, moved without printing it:
    ```sh
    mkdir -p ~/.config/milestone-runner
-   ssh <user>@<main server> "grep '^RUNNER_WORKER_TOKEN_1=' ~/.config/milestone-runner/web.env | cut -d= -f2-" \
-     | (umask 077; sed 's/^/RUNNER_WORKER_TOKEN=/' > ~/.config/milestone-runner/worker-1.env)
+   ssh <user>@<main server> "grep '^RUNNER_WORKER_TOKEN_2=' ~/.config/milestone-runner/web.env | cut -d= -f2-" \
+     | (umask 077; sed 's/^/RUNNER_WORKER_TOKEN=/' > ~/.config/milestone-runner/worker-2.env)
    ```
 5. **The units:**
    ```sh
@@ -405,7 +406,7 @@ Paths are fixed by the unit, relative to the home directory.
    loginctl enable-linger $USER
    ```
 6. **Check:** `journalctl --user -u milestone-runner-worker@1 -f` shows
-   `connected to main at ... as queue 1`; the board's Queue 1 panel is online
+   `connected to main at ... as queue 2`; the board's Queue 2 panel is online
    with the worker's name.
 
 | the worker's log / the panel says | cause | do |
@@ -456,3 +457,32 @@ Not built:
   with it, and is resumed).
 - Moving an item to another queue.
 - Sending an access layer's service token from a worker.
+
+
+---
+
+## 12. Three queues (2026-12-02, operator)
+
+The operator's order: queues 0 and 1 are workers on the main server, the
+queue that was 1 (the other server, no worker yet) is 2. Names, the
+operator's: 0 `renoir`, 1 `gogh`, 2 `mone` (`RUNNER_QUEUE_LABELS`).
+Deploying it renumbers the stored rows of the old queue 1 to queue 2
+(`queue_item.queue`, `run.worker`, the `scheduler` row `id` 2 to 3), so the
+items waiting for the other server stay there.
+
+Two workers share one host, which conflicts with N2 (a worker per host; a
+measurement needs a quiet host). The operator chose to add the second worker
+with a measurement lock (stage 2):
+
+- `bin/mlock measure -- <cmd>` takes the host exclusively; `bin/mlock build -- <cmd>`
+  takes it shared (builds and tests together, never during a measurement).
+  A kernel `flock` on `~/bench-runs/orchestration/mlock/`; a second file
+  orders the waiters, so a measurement is not starved by builds that keep
+  arriving. Exit 75 = not obtained in `--wait-s` (1800); the command did not run.
+- Every session's prompt states it (`RUNNER_MEASURE_LOCK`), with the waiting
+  time outside the time budget (CLA's proposal; the operator set the budget).
+- Advisory: a command not run through `mlock` takes no part, and a session
+  that ignores the prompt can still disturb a measurement. The policy does not
+  enforce it.
+- Both workers use one ckdbs clone (one local `dev`); their fetches and
+  worktree adds take turns (a flock in the clone's git dir).
