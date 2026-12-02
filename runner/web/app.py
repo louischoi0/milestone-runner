@@ -1199,6 +1199,15 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
         last_forced[0] = now
         return syncer.run_once(force=force)
 
+    @app.get("/api/publish/preview")
+    def api_publish_preview():
+        """Header icon dialog: what publishing dev to main would do. Not connected to git yet."""
+        return {"can_publish": False, "lines": ["dev를 origin/main에 병합하고 푸시하는 기능은 아직 연결되지 않았습니다 (화면만 준비됨)."]}
+
+    @app.post("/api/publish")
+    def api_publish():
+        raise HTTPException(501, "publishing dev to main is not connected yet")
+
     @app.post("/api/sync/new")
     def api_sync_new():
         """Header icon: look for newly registered milestones and add them. Add-only."""

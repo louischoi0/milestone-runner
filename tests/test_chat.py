@@ -400,3 +400,10 @@ def test_chat_rows_in_the_real_store():
     st.chat_insert({"id": base + 2, "role": "user", "text": "after clear", "model": None, "state": "done", "created_at": now})
     assert [r["text"] for r in st.chat_messages()] == ["after clear"]
     st.chat_clear()
+
+
+def test_publish_icon_is_on_the_page_and_does_nothing_yet():
+    c, _, _ = make()
+    assert c.get("/api/publish/preview", headers=BROWSER).json()["can_publish"] is False
+    assert c.post("/api/publish", headers=BROWSER).status_code == 501
+    assert c.post("/api/publish", headers=ASSISTANT).status_code == 401
