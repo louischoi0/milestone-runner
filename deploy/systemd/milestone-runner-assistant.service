@@ -1,0 +1,20 @@
+[Unit]
+Description=milestone runner assistant: answers the board's input box (Claude, read-only tools)
+After=network-online.target milestone-runner.service
+
+[Service]
+WorkingDirectory=%h/workspaces/orchestration
+# Reaches main over HTTP only. RUNNER_ASSISTANT_TOKEN (mode 0600) is the value main holds: it opens
+# /api/assistant/ and nothing else. A missing file fails the unit.
+Environment=RUNNER_MAIN_URL=http://127.0.0.1:8740
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+EnvironmentFile=%h/.config/milestone-runner/assistant.env
+ExecStart=%h/workspaces/orchestration/.venv/bin/python -m runner assistant
+Restart=always
+RestartSec=5
+# It writes only its own working directory (~/bench-runs/orchestration/assistant) and ~/.claude.
+NoNewPrivileges=yes
+TimeoutStopSec=20
+
+[Install]
+WantedBy=default.target
