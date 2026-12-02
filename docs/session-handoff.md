@@ -19,6 +19,33 @@ Operator, 2026-12-01:
 | H-D2 | A build or a test that went in within 5 minutes before that end is waited for. |
 | H-D3 | The time budget for tests is 25 minutes per stage and 80 minutes for the whole milestone (it was 20 minutes and about 1 hour). |
 
+Operator, 2026-12-02:
+
+| id | decision |
+|---|---|
+| H-D4 | A whole-milestone job no longer keeps one session for the milestone: each stage runs in its own session, and at a stage's land the session hands off to a new one. |
+| H-D5 | The 2-hour handoff counts per stage, not per milestone. |
+
+How H-D4 and H-D5 are built (`runner/executor.py`):
+
+- The whole-milestone prompt tells the session it does one step: the first
+  stage the Stage log does not record as landed, or the close when every stage
+  has landed; after its `STAGE <id> landed` line it ends the turn.
+- The runner takes `STAGE <id> landed` on a line of its own (markdown marks
+  allowed; not when quoted inside a sentence) as the stage's end. It does not
+  auto-continue that session; it sends the stage notice (`STAGE_PROMPT`: do
+  not begin the next stage, let what is running finish, write the handoff),
+  and starts the next session with the handoff, `handoff_reason = stage`.
+  The queue item goes on with the next run, as at the time limit (§4).
+- The close is a step of its own: the session after the last stage does it.
+  A session that writes `MILESTONE <id> closed` in the same turn as its stage
+  is not handed off: the work has ended.
+- H-D5: the 2-hour clock starts with each session, and a session now holds
+  one stage, so the limit is per stage. A stage that runs past it is handed
+  to a new session for the same stage, as before. `RUNNER_MAX_SESSIONS`
+  counts the sessions of one stage: it starts again at 0 at each stage.
+- A job of one stage (`sid` not `ALL`) is unchanged: it ends at its stage.
+
 CLA's readings, recorded as readings:
 
 - **H-D2 is built wider than its words.** Whatever tool call is in flight at
@@ -114,7 +141,7 @@ has its handoff in it and is told to continue. Not handled further.
 
 ## 5. Bounds
 
-- **Sessions in a row on one job: `RUNNER_MAX_SESSIONS` (8).** The eighth
+- **Sessions in a row on one stage: `RUNNER_MAX_SESSIONS` (8)** (per job before H-D4). The eighth
   session is not handed off; it ends at the other limits (turns, the wall
   clock of 4 h). Basis: without it a job that never reaches its end marker
   would take a new session every 2 hours for ever. CLA's addition, not asked for by the operator; `0` removes

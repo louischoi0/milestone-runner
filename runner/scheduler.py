@@ -497,7 +497,10 @@ class QueueLoop:
             if run.rotation == "started" and run.successor in self.ex.runs:
                 nxt = self.ex.runs[run.successor]
                 await self.backend.item_update(item["id"], run_id=nxt.id,
-                                               outcome=f"run {run.id} handed off to run {nxt.id} at the session limit")
+                                               outcome=f"run {run.id} handed off to run {nxt.id}"
+                                                       + (f" (stage {run.stage_done} landed)"
+                                                          if getattr(run, "rotate_why", "") == "stage"
+                                                          else " at the session limit"))
                 item, run = {**item, "run_id": nxt.id}, nxt
             elif run.rotation.startswith("failed"):
                 await self.backend.finish(item["id"], "failed", f"run {run.id}: {run.rotation[8:]}"[:400], True)

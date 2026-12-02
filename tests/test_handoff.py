@@ -597,3 +597,112 @@ def test_the_older_name_of_the_cost_figure_is_still_read(monkeypatch):
     assert limits_from_env().cost_warn_usd == 45.0
     monkeypatch.setenv("RUNNER_COST_WARN_USD", "60")
     assert limits_from_env().cost_warn_usd == 60.0
+
+
+# -- one session per stage -------------------------------------------------------------------------
+
+def test_a_landed_stage_is_handed_off_to_a_new_session_for_the_next_stage(world):
+    async def work(s):
+        if len(Session.made) == 1:
+            await s.tool("t1", "scripts/test.sh", 0.05)
+            await s.out.put(say("Stage log written.\nSTAGE ZZ-S1 landed"))
+            await s.out.put(result())
+        else:
+            await s.out.put(say("STAGE ZZ-S2 started"))
+            await s.think(30)
+    Session.work = work
+
+    async def go():
+        ex = world(session_max_s=0, max_sessions=2)
+        handed = []
+        ex.on_handoff = lambda a, b: handed.append((a.id, b.id))
+        run = await start(ex, auto_gate=False)
+        await until(lambda: handed)
+        old = Session.made[0]
+        ask = old.queries[1][1]
+        assert "stage ZZ-S1 has landed" in ask and "own session" in ask and "Do not begin it" in ask
+        assert run.state == "stopped" and run.rotation == "started" and run.stage_done == "ZZ-S1"
+        assert run.outcome == f"stage ZZ-S1 landed: handed off to run {run.successor}"
+        succ = ex.runs[run.successor]
+        assert succ.handoff_reason == "stage" and succ.generation == 0 and succ.sid == ALL_STAGES
+        await until(lambda: Session.made[1].queries)
+        first = Session.made[1].queries[0][1]
+        assert "this session does one step" in first and f"<handoff>\n{LONG}\n</handoff>" in first
+        await until(lambda: succ.state == "running" and succ.stage_done is None)
+        await asyncio.sleep(0.3)
+        assert succ.rotate is None                  # its stage has not landed: no handoff
+        await end(ex)
+    asyncio.run(go())
+
+
+def test_under_auto_gate_the_landed_stage_is_handed_off_not_continued(world):
+    async def work(s):
+        await s.out.put(say("**STAGE ZZ-S3 landed**"))
+        await s.out.put(result())
+    Session.work = work
+
+    async def go():
+        ex = world(session_max_s=0)
+        run = await start(ex, auto_gate=True)
+        await until(lambda: run.successor is not None)
+        old = Session.made[0]
+        assert not any("Auto gate: the operator is not answering" in q for _, q in old.queries)
+        assert run.auto_continues <= 1 and "has landed" in old.queries[1][1]
+        await end(ex)
+    asyncio.run(go())
+
+
+def test_a_stage_marker_quoted_in_prose_or_the_close_is_not_a_stage_handoff(world):
+    async def work(s):
+        await s.out.put(say("Next I write `STAGE ZZ-S1 landed` once the suite is green."))
+        await s.out.put(say("STAGE ZZ-S4 landed\nMILESTONE ZZ closed"))
+        await s.out.put(result())
+    Session.work = work
+
+    async def go():
+        ex = world(session_max_s=0)
+        run = await start(ex, auto_gate=False)
+        await asyncio.sleep(0.6)
+        assert run.stage_done == "ZZ-S4" and run.finished_marker == "closed"
+        assert run.rotate in (None, "off") and run.successor is None and len(Session.made) == 1
+        await end(ex)
+    asyncio.run(go())
+
+
+def test_a_single_stage_run_ends_at_its_stage_and_is_not_handed_off(world):
+    async def work(s):
+        await s.out.put(say("STAGE ZZ-S2 landed"))
+        await s.out.put(result())
+    Session.work = work
+
+    async def go():
+        ex = world(session_max_s=0)
+        run = await ex.start(mkey="ZZ", mid="ZZ", sid="ZZ-S2", order_path="o.md", note="", auto_gate=False)
+        await asyncio.sleep(0.5)
+        assert run.finished_marker == "landed" and run.stage_done is None and run.successor is None
+        await end(ex)
+    asyncio.run(go())
+
+
+def test_the_time_limit_counts_per_stage_session(world):
+    async def work(s):
+        if len(Session.made) == 1:
+            await s.think(0.25)
+            await s.out.put(say("STAGE ZZ-S1 landed"))
+            await s.out.put(result())
+        else:
+            await s.think(30)
+    Session.work = work
+
+    async def go():
+        ex = world(session_max_s=0.6)
+        run = await start(ex, auto_gate=False)
+        await until(lambda: run.successor is not None)
+        succ = ex.runs[run.successor]
+        assert run.rotate_why == "stage"
+        t0 = time.monotonic()
+        await until(lambda: succ.successor is not None, timeout=4)
+        assert time.monotonic() - t0 >= 0.4                     # the next stage's session has its own clock
+        assert succ.rotate_why == "rotation" and ex.runs[succ.successor].generation == 1
+        await end(ex)
+    asyncio.run(go())
