@@ -483,3 +483,6 @@ summary, label[for], label:has(> input[type="checkbox"]), label:has(> input[type
 .cat.k-improved, .cat.k-verified { background: #dff3e4; }
 .cat.k-refuted, .cat.k-error { background: #fbe3e1; }
 .cat.k-discarded { background: #ececec; }
+/* Assistant panel: the input and the model choice on the page's own background, a border only */
+#chat .chat-form textarea, #chat .chat-form select { background: transparent; border: 1px solid var(--line-strong); box-shadow: none; }
+#chat .chat-form textarea:focus, #chat .chat-form select:focus { background: transparent; border-color: var(--accent); }
