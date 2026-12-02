@@ -10,6 +10,9 @@ the runner tells every run the same list in its start prompt (`NOTE_TAGS_TXT` in
 | `[implemented]` | 구현 | something built or changed |
 | `[improved]` | 개선 | a measured thing made better, with the number |
 | `[measured]` | 측정 | a measurement taken |
+| `[benchmark]` | 벤치마킹 | a benchmark run against a baseline or another build |
+| `[experiment]` | 실험(연구) | an experiment or research run to learn something |
+| `[poc]` | 개념검증 | the smallest build that shows an idea works or not |
 | `[error]` | 오류 | something that failed or broke |
 | `[hypothesis]` | 가설 | a premise before it is tested |
 | `[verified]` | 검증됨 | a hypothesis or bar that held |

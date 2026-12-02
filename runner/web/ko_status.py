@@ -93,11 +93,14 @@ _RULES = [
     ("검증됨", re.compile(r"(?i)confirm|verified|holds|passed|met the bar|검증|확인됨|통과")),
     ("가설", re.compile(r"(?i)hypothes|premise|assum|expect|가설|전제")),
     ("오류", re.compile(r"(?i)error|fail|panic|crash|broke|bug|오류|실패|깨짐")),
+    ("개념검증", re.compile(r"(?i)\bpoc\b|proof[- ]of[- ]concept|prototype|개념\s*검증")),
+    ("벤치마킹", re.compile(r"(?i)benchmark|벤치마[킹크]")),
+    ("실험(연구)", re.compile(r"(?i)experiment|research|investigat|spike|실험|연구")),
     ("측정", re.compile(r"(?i)measur|bench|p50|p99|latency|throughput|\bms\b|qps|측정")),
     ("개선", re.compile(r"(?i)improv|faster|reduc|speed|optimi|개선|단축|절감")),
     ("구현", re.compile(r"(?i)implement|added|built|wrote|landed|구현|추가")),
 ]
-CATS = ("구현", "개선", "측정", "오류", "가설", "검증됨", "가설 반박됨", "폐기")
+CATS = ("구현", "개선", "측정", "벤치마킹", "실험(연구)", "개념검증", "오류", "가설", "검증됨", "가설 반박됨", "폐기")
 _SENT = re.compile(r"(?<=[.;])\s|\s—\s|\s\|\s")
 
 
@@ -111,7 +114,8 @@ def brief(note: Optional[str], n: int = 90) -> str:
 
 # The tag a session starts a note with (ckdbs rule-workflow-mode.md, "Note tags"): always English.
 TAGS = {"implemented": "구현", "improved": "개선", "measured": "측정", "error": "오류", "hypothesis": "가설",
-        "verified": "검증됨", "refuted": "가설 반박됨", "discarded": "폐기"}
+        "verified": "검증됨", "refuted": "가설 반박됨", "discarded": "폐기", "benchmark": "벤치마킹", "experiment": "실험(연구)",
+        "poc": "개념검증"}
 _TAG = re.compile(r"^\s*\[(" + "|".join(TAGS) + r")\]\s*")
 
 

@@ -59,3 +59,13 @@ def test_every_run_is_told_the_tags():
     for sid in ("ALL", "X-S1"):
         p = build_prompt("X", sid, "instructions/x.md", "/w", "wf-x", "")
         assert all(f"[{t}]" in p for t in TAGS)
+
+
+def test_experiment_poc_and_benchmark_tags_and_keywords():
+    from runner.web.ko_status import classify, progress_counts
+    assert classify({"kind": "note", "note": "[poc] latch-free scan holds at 1M rows"}) == ("개념검증", "latch-free scan holds at 1M rows")
+    assert classify({"kind": "note", "note": "[benchmark] oltpc 8 threads: 41k vs 36k"})[0] == "벤치마킹"
+    assert classify({"kind": "note", "note": "[experiment] tried a 2-level index"})[0] == "실험(연구)"
+    assert classify({"kind": "note", "note": "ran a benchmark of the scan"})[0] == "벤치마킹"
+    assert classify({"kind": "note", "note": "proof of concept for the ring"})[0] == "개념검증"
+    assert progress_counts([{"kind": "note", "note": "[poc] a"}, {"kind": "note", "note": "[experiment] b"}]) == [("실험(연구)", 1), ("개념검증", 1)]
