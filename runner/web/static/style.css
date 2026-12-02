@@ -412,9 +412,14 @@ ul.list.compact li, ol.list.compact li { font-size: 0.9rem; line-height: 1.5; pa
 /* Board: queue card folded to one line */
 .sched-line { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2) var(--s4); font-size: 0.9rem; }
 .sched-line .sl-part { display: inline-flex; flex-wrap: wrap; align-items: center; gap: var(--s2); }
-.sched-panel.foldable { cursor: pointer; }
-.sched-panel.foldable .sched-fold, .sched-panel.foldable a, .sched-panel.foldable button { cursor: auto; }
-.sched-panel.foldable a { cursor: pointer; }
+.sched-panel.foldable .sched-fold { cursor: auto; }       /* the unfolded part does not toggle; what is clickable in it keeps its pointer below */
 .sched-line:focus-visible { outline: 2px solid var(--accent, currentColor); outline-offset: 2px; border-radius: var(--r2); }
 .sched-fold { margin-top: var(--s3); }
 .sched-fold[hidden] { display: none; }
+
+/* Everything that takes a click shows a pointer. A disabled control is left to `button[disabled]` (not-allowed). */
+a[href], button:not([disabled]), input[type="button"]:not([disabled]), input[type="submit"]:not([disabled]),
+input[type="checkbox"]:not([disabled]), input[type="radio"]:not([disabled]), select:not([disabled]),
+summary, label[for], label:has(> input[type="checkbox"]), label:has(> input[type="radio"]),
+[role="button"], [data-act]:not([disabled]), [data-pg]:not([disabled]),
+.sched-panel.foldable, .sched-line { cursor: pointer; }

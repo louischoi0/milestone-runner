@@ -498,3 +498,14 @@ def test_queue_card_is_folded_to_one_line_with_show_more():
     assert "DY" in line and "FY" in line and 'aria-expanded="false"' in line and "Show more" not in card
     assert 'class="mid" href="/m/GB"' in line and 'class="mid" href="/m/DY"' in line      # a letter links to its milestone
     assert 'id="sched-fold" hidden' in card and "In progress <span" in card.split('id="sched-fold"')[1]
+
+
+def test_every_clickable_element_has_a_pointer_cursor():
+    from pathlib import Path
+    css = (Path(__file__).resolve().parent.parent / "runner" / "web" / "static" / "style.css").read_text()
+    rule = css[css.rindex("Everything that takes a click"):]
+    sel, body = rule.split("{", 1)[0], rule.split("{", 1)[1].split("}")[0]
+    assert "cursor: pointer" in body
+    for s in ("a[href]", "button:not([disabled])", "select:not([disabled])", "summary", "[role=\"button\"]",
+              "[data-act]:not([disabled])", "[data-pg]:not([disabled])", ".sched-panel.foldable", "label[for]"):
+        assert s in sel, s
