@@ -423,3 +423,8 @@ input[type="checkbox"]:not([disabled]), input[type="radio"]:not([disabled]), sel
 summary, label[for], label:has(> input[type="checkbox"]), label:has(> input[type="radio"]),
 [role="button"], [data-act]:not([disabled]), [data-pg]:not([disabled]),
 .sched-panel.foldable, .sched-line { cursor: pointer; }
+
+/* Board: progress so far, one line per milestone */
+.progress-lines { list-style: none; margin: 0; padding: 0; font-size: 0.88rem; }
+.progress-lines li { padding: var(--s2) 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+.progress-lines li:first-child { border-top: 0; }

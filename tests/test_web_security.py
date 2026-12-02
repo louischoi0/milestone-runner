@@ -509,3 +509,44 @@ def test_every_clickable_element_has_a_pointer_cursor():
     for s in ("a[href]", "button:not([disabled])", "select:not([disabled])", "summary", "[role=\"button\"]",
               "[data-act]:not([disabled])", "[data-pg]:not([disabled])", ".sched-panel.foldable", "label[for]"):
         assert s in sel, s
+
+
+def test_board_has_a_progress_area_above_the_queue_cards():
+    import dataclasses
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    from runner import config as config_mod
+    from runner.web.app import create_app
+
+    at = datetime(2026, 12, 2, 1, 25, tzinfo=timezone.utc)
+
+    class Sched:
+        def status(self):
+            return {"state": "running", "paused": False, "online": True, "last_tick": None, "label": "renoir",
+                    "current": {"mkey": "ZZ", "run_id": 2}, "history": [], "waiting_on": None, "last_error": None,
+                    "queued": [{"mkey": "YY", "scope": "ALL", "auto_gate": False}]}
+
+    class Store2(FakeStore):
+        def milestones(self, snap):
+            base = FakeStore().milestones(snap)[0]
+            return [dict(base, key="ZZ", mid="ZZ", title="Zed", stages_planned=5),
+                    dict(base, key="YY", mid="YY", title="Why"), dict(base, key="XX", mid="XX", title="Ex")]
+
+        def ms_states(self):
+            return {"ZZ": {"status": "open", "stage": "ZZ-S4", "landed": "ZZ-S0,ZZ-S1,ZZ-S2,ZZ-S3", "updated_at": at, "source": "session", "seeded_from": None}}
+
+        def ms_events(self, mkey=None, limit=200):
+            return [{"kind": "session-start", "stage": None, "at": at},
+                    {"kind": "stage-landed", "stage": "ZZ-S3", "at": at}] if mkey == "ZZ" else []
+
+    ex = SimpleNamespace(active_runs=lambda: [SimpleNamespace(mkey="ZZ", id=2, sid="ALL", state="running", auto_gate=False,
+                         model=None, model_used=None, queue=0, finished_marker=None)], runs={}, apikey=None)
+    cfg = dataclasses.replace(config_mod.load(), api_key=None, web_host="127.0.0.1")
+    html = TestClient(create_app(cfg, Store2(), None, start_sync=False, executor=ex, scheduler=Sched())).get("/").text
+    assert html.index('id="progress"') < html.index('id="scheduler"')
+    sec = html.split('id="progress"')[1].split("</section>")[0]
+    lines = [l for l in sec.split("<li>")[1:]]
+    assert len(lines) == 2 and "ZZ" in lines[0] and "YY" in lines[1] and "XX" not in sec     # running first, then queued
+    assert "running in renoir" in lines[0] and "stage ZZ-S4 open" in lines[0] and "4 of 5 stages landed" in lines[0]
+    assert "latest: landed ZZ-S3 at 12-02 01:25 UTC" in lines[0] and "session" not in lines[0]
+    assert "queued #1 in renoir" in lines[1]

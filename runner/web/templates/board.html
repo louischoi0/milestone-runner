@@ -23,6 +23,17 @@
 {% endmacro %}
 {% from "left_macros.html" import left_item with context %}
 {% block body %}
+{% if scheds %}
+<section class="panel" id="progress">
+  <div class="sched-head"><h2>Progress so far</h2>
+    <span class="muted small">one line per milestone in progress, queued or paused</span></div>
+  {% if progress %}
+  <ul class="progress-lines">
+    {% for p in progress %}<li><a class="mid" href="/m/{{ p.mkey }}">{{ p.mkey }}</a> <span class="muted">{{ p.title[:48] }}</span> — {{ p.text }}</li>{% endfor %}
+  </ul>
+  {% else %}<p class="muted">Nothing in progress, queued or paused.</p>{% endif %}
+</section>
+{% endif %}
 {% for sched in scheds or [] %}
 {% set sfx = '' if sched.queue == 0 else '-' ~ sched.queue %}
 {% set mine = sched.runs if sched.runs is defined else active %}
