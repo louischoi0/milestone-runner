@@ -494,5 +494,6 @@ def test_queue_card_is_folded_to_one_line_with_show_more():
     card = html.split('id="scheduler"')[1].split("</section>")[0]
     line = card.split('id="sched-line"')[1].split('id="sched-fold"')[0]
     assert "GB" in line and "running" in line and "since 01:16 UTC" in line
-    assert "DY" in line and "FY" in line and "Show more" in line and 'aria-expanded="false"' in line
+    assert "DY" in line and "FY" in line and 'aria-expanded="false"' in line and "Show more" not in card
+    assert 'class="mid" href="/m/GB"' in line and 'class="mid" href="/m/DY"' in line      # a letter links to its milestone
     assert 'id="sched-fold" hidden' in card and "In progress <span" in card.split('id="sched-fold"')[1]

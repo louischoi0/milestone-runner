@@ -26,7 +26,7 @@
 {% for sched in scheds or [] %}
 {% set sfx = '' if sched.queue == 0 else '-' ~ sched.queue %}
 {% set mine = sched.runs if sched.runs is defined else active %}
-<section class="panel sched-panel" id="scheduler{{ sfx }}" data-queue="{{ sched.queue }}">
+<section class="panel sched-panel foldable" id="scheduler{{ sfx }}" data-queue="{{ sched.queue }}">
   <div class="sched-head">
     <h2>{% if scheds|length > 1 %}Queue {{ sched.queue }} <span class="muted">— {{ sched.label }}</span>{% else %}Scheduler{% endif %}</h2>
     <span class="pill {{ 'ok' if sched.online else 'st-open' }}">{{ 'online' if sched.online else 'offline' }}</span>
@@ -36,13 +36,12 @@
     <a class="more" href="/queue#queue-{{ sched.queue }}">Queue page →</a>
   </div>
   {% if sched.last_error %}<p class="banner err">{{ sched.last_error }}</p>{% endif %}
-  <div class="sched-line" id="sched-line{{ sfx }}">
+  <div class="sched-line" id="sched-line{{ sfx }}" data-queue="{{ sched.queue }}" role="button" tabindex="0" aria-expanded="false" aria-controls="sched-fold{{ sfx }}" title="Click the card to unfold or fold it">
     <span class="sl-part"><b>In progress</b>
       {% if mine %}{% for a in mine %}<a class="mid" href="/m/{{ a.mkey }}">{{ a.mkey }}</a> <span class="pill run-{{ a.state }}">{{ a.state }}</span>{% if a.started_at %} <span class="muted small">since {{ a.started_at[11:16] if a.started_at is string else a.started_at.strftime('%H:%M') }} UTC</span>{% endif %}{{ ', ' if not loop.last }}{% endfor %}
       {% else %}<span class="muted">none</span>{% endif %}</span>
     <span class="sl-part"><b>Queued</b> <span class="count">{{ sched.queued|length }}</span>
       {% if sched.queued %}{% for i in sched.queued[:6] %}<a class="mid" href="/m/{{ i.mkey }}">{{ i.mkey }}</a>{{ ' ' if not loop.last }}{% endfor %}{% if sched.queued|length > 6 %} <span class="muted">+{{ sched.queued|length - 6 }}</span>{% endif %}{% endif %}</span>
-    <button type="button" class="small sched-toggle" data-queue="{{ sched.queue }}" aria-expanded="false" aria-controls="sched-fold{{ sfx }}">Show more</button>
   </div>
   <div class="sched-fold" id="sched-fold{{ sfx }}" hidden>
   {% if sched.paused %}

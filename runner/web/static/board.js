@@ -1,17 +1,27 @@
 // Board: resume a paused queue; "Queue again" for a job that came out of a queue.
 (function () {
-  // Queue cards: folded to one line; "Show more" unfolds the rest below. The page reloads
-  // on a new snapshot, so which cards are open is kept for the tab (sessionStorage).
+  // Queue cards: folded to one line. A click on the card (its head or its one line, not the
+  // unfolded part) unfolds or folds it; a link, button or field inside it keeps its own
+  // click, so a milestone letter still opens the milestone's page. The page reloads on a
+  // new snapshot, so which cards are open is kept for the tab (sessionStorage).
   var KEY = 'board-open-queues', open = {};
   try { open = JSON.parse(sessionStorage.getItem(KEY) || '{}'); } catch (e) {}
-  document.querySelectorAll('.sched-toggle').forEach(function (b) {
-    var q = b.dataset.queue, fold = document.getElementById(b.getAttribute('aria-controls'));
+  document.querySelectorAll('.sched-panel.foldable').forEach(function (card) {
+    var q = card.dataset.queue, line = card.querySelector('.sched-line'), fold = card.querySelector('.sched-fold');
     var set = function (on) {
-      fold.hidden = !on; b.setAttribute('aria-expanded', on ? 'true' : 'false'); b.textContent = on ? 'Show less' : 'Show more';
+      fold.hidden = !on; line.setAttribute('aria-expanded', on ? 'true' : 'false'); card.classList.toggle('unfolded', on);
       open[q] = on; try { sessionStorage.setItem(KEY, JSON.stringify(open)); } catch (e) {}
     };
     if (open[q]) set(true);
-    b.onclick = function () { set(fold.hidden); };
+    card.addEventListener('click', function (ev) {
+      if (ev.target.closest('a, button, input, select, textarea, label') || fold.contains(ev.target)) return;
+      var sel = window.getSelection && window.getSelection();
+      if (sel && String(sel).length) return;                    // text being selected: not a click
+      set(fold.hidden);
+    });
+    line.addEventListener('keydown', function (ev) {
+      if ((ev.key === 'Enter' || ev.key === ' ') && ev.target === line) { ev.preventDefault(); set(fold.hidden); }
+    });
   });
   // Two clicks, no dialog box: a browser that suppresses dialogs makes
   // window.confirm return false silently, and the button would do nothing.

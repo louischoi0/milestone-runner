@@ -412,6 +412,9 @@ ul.list.compact li, ol.list.compact li { font-size: 0.9rem; line-height: 1.5; pa
 /* Board: queue card folded to one line */
 .sched-line { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2) var(--s4); font-size: 0.9rem; }
 .sched-line .sl-part { display: inline-flex; flex-wrap: wrap; align-items: center; gap: var(--s2); }
-.sched-line .sched-toggle { margin-left: auto; }
+.sched-panel.foldable { cursor: pointer; }
+.sched-panel.foldable .sched-fold, .sched-panel.foldable a, .sched-panel.foldable button { cursor: auto; }
+.sched-panel.foldable a { cursor: pointer; }
+.sched-line:focus-visible { outline: 2px solid var(--accent, currentColor); outline-offset: 2px; border-radius: var(--r2); }
 .sched-fold { margin-top: var(--s3); }
 .sched-fold[hidden] { display: none; }
