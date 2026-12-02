@@ -400,3 +400,25 @@ def test_chat_rows_in_the_real_store():
     st.chat_insert({"id": base + 2, "role": "user", "text": "after clear", "model": None, "state": "done", "created_at": now})
     assert [r["text"] for r in st.chat_messages()] == ["after clear"]
     st.chat_clear()
+
+
+def test_every_pause_change_is_recorded_with_who_did_it(tmp_path):
+    store, sched = ChatStore(), Sched()
+    cfg = dataclasses.replace(config_mod.load(), api_key="k" * 24, web_host="127.0.0.1", assistant_token=TOKEN,
+                              data_dir=tmp_path)
+    c = TestClient(create_app(cfg, store, None, start_sync=False, scheduler=sched))
+    assert c.get("/api/scheduler/log", headers=BROWSER).json()["entries"] == []
+    assert c.post("/api/scheduler", json={"paused": True, "queue": 0}, headers=BROWSER).status_code == 200
+    assert c.post("/api/scheduler", json={"paused": False, "queue": 0}, headers=BROWSER).status_code == 200
+    mid, acts = propose(c, [{"kind": "queue_pause", "args": {"queue": 0}, "reason": "r"}])
+    c.post(f"/api/chat/{mid}/actions/0", json={"do": "confirm"}, headers=BROWSER)
+    e = c.get("/api/scheduler/log", headers=BROWSER).json()["entries"]
+    assert [(x["queue"], x["paused"], x["by"]) for x in e] == [
+        (0, True, "assistant (operator's Confirm)"), (0, False, "operator (web)"), (0, True, "operator (web)")]
+    assert e[1]["client"] and e[1]["at"].endswith("+00:00")
+    assert c.get("/api/scheduler/log?queue=1", headers=BROWSER).json()["entries"] == []
+    assert len(c.get("/api/scheduler/log?queue=0&limit=2", headers=BROWSER).json()["entries"]) == 2
+    assert len((tmp_path / "queue-pauses.jsonl").read_text().splitlines()) == 3        # kept on disk across restarts
+    again = TestClient(create_app(cfg, store, None, start_sync=False, scheduler=Sched()))
+    assert len(again.get("/api/scheduler/log", headers=BROWSER).json()["entries"]) == 3
+    assert c.get("/api/scheduler/log", headers=ASSISTANT).status_code == 401

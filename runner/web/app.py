@@ -698,11 +698,60 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
             raise HTTPException(409, str(e))
         return {"ok": True}
 
+    pause_log = cfg.data_dir / "queue-pauses.jsonl"
+
+    def record_pause(queue: int, paused: bool, by: str, detail: str = "", client: str = "") -> None:
+        """Every change of a queue's pause, one JSON line: when, which queue, paused or resumed, by whom
+        (operator from the web, the assistant on the operator's Confirm, or auto for a failed or stopped job)."""
+        row = {"at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "queue": queue,
+               "label": labels[queue] if 0 <= queue < len(labels) else str(queue), "paused": bool(paused),
+               "by": by, "detail": str(detail)[:300], "client": client}
+        log.info("queue %s %s by %s%s%s", queue, "paused" if paused else "resumed", by,
+                 f" ({client})" if client else "", f": {detail}" if detail else "")
+        try:
+            pause_log.parent.mkdir(parents=True, exist_ok=True)
+            with pause_log.open("a") as f:
+                f.write(json.dumps(row, ensure_ascii=False) + "\n")
+        except OSError:
+            log.exception("queue pause log not written")
+
+    def pause_history(queue: Optional[int] = None, limit: int = 50) -> list[dict]:
+        try:
+            lines = pause_log.read_text().splitlines()[-2000:]
+        except OSError:
+            return []
+        rows = []
+        for l in reversed(lines):
+            try:
+                r = json.loads(l)
+            except ValueError:
+                continue
+            if queue is None or r.get("queue") == queue:
+                rows.append(r)
+                if len(rows) >= limit:
+                    break
+        return rows
+
+    if scheduler is not None:
+        for _q in range(n_queues):
+            try:
+                scheduler.get(_q).on_pause = record_pause
+            except Exception:
+                pass
+
     @app.post("/api/scheduler")
-    async def api_scheduler(body: dict = Body(...)):
+    async def api_scheduler(request: Request, body: dict = Body(...)):
         """Pause or resume one queue (`queue`, default 0); the others go on."""
-        await need_scheduler().set_paused(bool(body.get("paused")), queue=parse_queue(body.get("queue", 0)))
+        q = parse_queue(body.get("queue", 0))
+        paused = bool(body.get("paused"))
+        await need_scheduler().set_paused(paused, queue=q)
+        record_pause(q, paused, "operator (web)", client=request.client.host if request.client else "")
         return {"ok": True}
+
+    @app.get("/api/scheduler/log")
+    def api_scheduler_log(queue: Optional[int] = None, limit: int = 50):
+        """Who paused or resumed which queue, newest first."""
+        return {"entries": pause_history(queue, max(1, min(500, limit)))}
 
     @app.post("/api/queue/{qid}/edit")
     async def api_queue_edit(qid: int, body: dict = Body(...)):
@@ -965,6 +1014,7 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
         if kind in ("queue_pause", "queue_resume"):
             q = parse_queue(a["queue"])
             await need_scheduler().set_paused(kind == "queue_pause", queue=q)
+            record_pause(q, kind == "queue_pause", "assistant (operator's Confirm)")
             return f"queue {q} {'paused' if kind == 'queue_pause' else 'resumed'}"
         if kind == "queue_requeue":
             await need_scheduler().requeue(a["item"])

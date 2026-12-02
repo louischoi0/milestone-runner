@@ -188,3 +188,27 @@ def test_pause_info_names_the_job_that_paused_it():
         await sc.set_paused(False)
 
     asyncio.run(flow())
+
+
+def test_a_pause_by_a_failed_job_is_reported_to_on_pause():
+    st = Store("127.0.0.1", int(PORT))
+    st.ensure_schema()
+    for i in st.queue_items(("queued", "running")):
+        st.queue_update(i["id"], state="removed")
+    st.scheduler_set(False, __import__("datetime").datetime.now(__import__("datetime").timezone.utc))
+    st.write_snapshot(Snapshot("f" * 40, [ms("QF")], [], []))
+    ex = FakeExecutor()
+    sc = Scheduler(st, ex)
+    seen = []
+    sc.on_pause = lambda q, paused, by, detail: seen.append((q, paused, by, detail))
+
+    async def flow():
+        await sc.enqueue(mkey="QF", mid="QF", scope="ALL", auto_gate=False, note="")
+        await sc.tick()
+        r = ex.runs[max(ex.runs)]
+        r.state, r.outcome = "failed", "boom"
+        await sc.tick()
+        assert len(seen) == 1 and seen[0][:3] == (0, True, "auto") and "QF" in seen[0][3] and "failed" in seen[0][3]
+        await sc.set_paused(False)
+
+    asyncio.run(flow())

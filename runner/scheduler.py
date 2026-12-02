@@ -77,6 +77,7 @@ class Scheduler:
         # The flow. In one process it is this object's own loop; with a
         # worker process, `presence` reports that worker instead.
         self.loop = QueueLoop(self, executor, self.queue)
+        self.on_pause = None    # called (queue, paused, by, detail) when this queue's pause changes
         self.presence: Optional[Callable[[], dict]] = None
         self.notify: Optional[Callable[[], None]] = None    # wakes the worker's flow
 
@@ -324,6 +325,8 @@ class Scheduler:
             if pause:       # this queue only: the other queues go on
                 await asyncio.to_thread(self.store.scheduler_set, True, t, self.queue)
         log.info("queue %s item %s %s: %s", self.queue, qid, state, outcome)
+        if pause and self.on_pause:
+            self.on_pause(self.queue, True, "auto", f"item {qid} ({item.get('mkey')}) {state}: {outcome}")
 
     async def recover_running(self) -> int:
         """After the flow's process restarted: the item that was running is
