@@ -29,7 +29,7 @@
     <span class="muted small">one line per milestone in progress, queued or paused</span></div>
   {% if progress %}
   <ul class="progress-lines">
-    {% for p in progress %}<li><a class="mid" href="/m/{{ p.mkey }}">{{ p.mkey }}</a> <span class="muted">{{ p.title[:48] }}</span> — {{ p.text }}</li>{% endfor %}
+    {% for p in progress %}<li><a class="mid" href="/m/{{ p.mkey }}">{{ p.mkey }}</a> <span class="muted">{{ p.title[:48] }}{{ "…" if p.title|length > 48 }}</span> — {{ p.text }}</li>{% endfor %}
   </ul>
   {% else %}<p class="muted">Nothing in progress, queued or paused.</p>{% endif %}
 </section>
