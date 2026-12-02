@@ -415,12 +415,13 @@ def test_board_and_queue_page_show_each_queue_with_its_own_pause():
     c = TestClient(create_app(cfg, Store2(), None, start_sync=False, executor=ex, scheduler=Sched()))
     html = c.get("/").text
     p0 = html.split('id="scheduler"')[1].split("</section>")[0]
-    p1 = html.split('id="scheduler-1"')[1].split("</section>")[0]
     assert "Queue 0" in p0 and "main server" in p0 and "online" in p0 and "pause-banner" not in p0
     assert "ZZ" in p0.split("In progress")[1] and "WW" not in p0             # queue 0's session only
-    assert "Queue 1" in p1 and "offline" in p1 and 'id="pause-banner-1"' in p1 and 'data-queue="1"' in p1
-    assert "WW" in p1.split("In progress")[1].split("<h3>Queue")[0]          # the Go ahead run on queue 1's worker
-    assert 'id="sched-resume-1"' in p1 and "paused by the operator" in p1
+    # queue 1's worker is offline: no card (no pause banner, no resume button), only the warning
+    assert 'id="scheduler-1"' not in html and 'id="pause-banner-1"' not in html and 'id="sched-resume-1"' not in html
+    w = html.split('id="worker-offline-1"')[1].split("</p>")[0]
+    assert "Queue 1" in w and "server 1" in w and "worker not connected" in w and 'role="alert"' in html
+    assert "worker-offline" not in p0                                       # an online queue has no warning
     card = lambda k: html.split(f'data-key="{k}"')[1].split("</a>")[0]
     assert "queued #1" in card("YY") and "queued #1 · queue 1" in card("XX")
     js = c.get("/static/board.js").text

@@ -26,6 +26,10 @@
 {% for sched in scheds or [] %}
 {% set sfx = '' if sched.queue == 0 else '-' ~ sched.queue %}
 {% set mine = sched.runs if sched.runs is defined else active %}
+{% if not sched.online %}
+<p class="banner err worker-offline" id="worker-offline{{ sfx }}" data-queue="{{ sched.queue }}" role="alert"><b>Queue {{ sched.queue }}{% if scheds|length > 1 %} — {{ sched.label }}{% endif %}: worker not connected.</b>
+  {% if sched.waiting_on %}<span class="small">{{ sched.waiting_on }}</span>{% endif %}</p>
+{% else %}
 <section class="panel sched-panel foldable" id="scheduler{{ sfx }}" data-queue="{{ sched.queue }}">
   <div class="sched-head">
     <h2>{% if scheds|length > 1 %}Queue {{ sched.queue }} <span class="muted">— {{ sched.label }}</span>{% else %}Scheduler{% endif %}</h2>
@@ -110,6 +114,7 @@
   </div>
   </div>
 </section>
+{% endif %}
 {% endfor %}
 {% if left and (left.done or left.pending or left.removed) %}
 <section class="panel" id="queue-left">
