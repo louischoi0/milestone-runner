@@ -36,7 +36,7 @@ import subprocess
 import time
 from collections import deque
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
 
@@ -388,8 +388,8 @@ class Executor:
         return n
 
     def _restart_outcome(self) -> str:
-        at = self.closing.strftime("%H:%M:%S") if self.closing else "?"
-        return (f"the runner service stopped at {at} UTC while this run was active (a restart or deploy); "
+        at = self.closing.astimezone(timezone(timedelta(hours=9))).strftime("%H:%M:%S") if self.closing else "?"
+        return (f"the runner service stopped at {at} KST while this run was active (a restart or deploy); "
                 "the session is saved: resume it")
 
     async def shutdown(self, wait_s: float = 5.0) -> None:

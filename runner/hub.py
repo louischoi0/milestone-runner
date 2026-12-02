@@ -22,7 +22,7 @@ import asyncio
 import json
 import logging
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 from . import wire
@@ -193,7 +193,7 @@ class Hub:
             err = f"worker refused: {l.refused}"
         elif not l.online:
             err = ("no worker has connected for this queue since main started" if l.seen is None
-                   else f"worker {l.name or '?'} offline since {l.seen_at:%m-%d %H:%M:%S} UTC")
+                   else f"worker {l.name or '?'} offline since {l.seen_at.astimezone(timezone(timedelta(hours=9))):%m-%d %H:%M:%S} KST")
         return {"online": l.online, "last_tick": l.last_tick, "last_error": err,
                 "worker": l.name and (l.name if l.host in (None, l.name) else f"{l.name}@{l.host}")}
 
