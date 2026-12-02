@@ -63,15 +63,19 @@
   {% if state.sessions %}
   <p>Open sessions: {% for x in state.sessions %}<code>{{ x.source }} {{ x.session[:16] }}</code>{{ ', ' if not loop.last }}{% endfor %}</p>
   {% endif %}
+  {% if ko_counts %}<p class="prog-counts" title="이벤트 기록을 키워드로 읽은 분류입니다">진행 요약:
+    {% for c, n in ko_counts %}<span class="cat c-{{ loop.index0 }}">{{ c }} {{ n }}</span>{% endfor %}</p>{% endif %}
   <details>
     <summary>History ({{ state.history|length }})</summary>
     <ul class="list compact">
-      {% for e in state.history %}
-      <li><span class="ts muted small">{{ e.at[:16]|replace('T',' ') }}</span> <b>{{ e.kind }}</b>
-        {% if e.stage %}{{ e.stage }}{% endif %}{% if e.status %} → {{ e.status }}{% endif %}
+      {% for e in hist %}
+      <li><span class="ts muted small">{{ e.at|kst('%m-%d %H:%M') }}</span>
+        {% if e.cat %}<span class="cat">{{ e.cat }}</span> {{ e.brief }}{% else %}<b>{{ e.brief }}</b>{% endif %}
+        <span class="muted small">· {{ e.kind }}{% if e.stage %} {{ e.stage }}{% endif %}{% if e.status %} → {{ e.status }}{% endif %}
         {% if e.commit %}<a href="{{ github }}/commit/{{ e.commit }}"><code>{{ e.commit[:9] }}</code></a>{% endif %}
         {% if e.ref %}<code>{{ e.ref }}</code>{% endif %}
-        <span class="muted">{{ e.source }}{% if e.run_id %} · <a href="/runs/{{ e.run_id }}">run</a>{% endif %}{% if e.note %} · {{ e.note[:200] }}{% endif %}</span></li>
+        · {{ e.source }}{% if e.run_id %} · <a href="/runs/{{ e.run_id }}">run</a>{% endif %}</span>
+        {% if e.note and e.cat and e.note|length > e.brief|length + 2 %}<details class="note-more"><summary class="muted small">원문</summary><p class="muted small">{{ e.note[:600] }}</p></details>{% endif %}</li>
       {% endfor %}
     </ul>
   </details>

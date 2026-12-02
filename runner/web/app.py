@@ -31,7 +31,7 @@ from ..hub import Refused
 from .. import chat, wire
 from ..overview import overview as overview_of
 from ..msstate import EventError, MsState
-from .ko_status import explain as ko_explain
+from .ko_status import classify as ko_classify, explain as ko_explain, progress_counts as ko_counts
 from .publish import Publisher
 
 HERE = Path(__file__).parent
@@ -521,8 +521,9 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
             key=key, title=m["title"], status=state["status"] or m.get("eff_status"), stage=state["stage"],
             stages=stages, landed=state["landed"], open_items=m.get("open_items") or 0, where=where, active=active,
             last_item=last_item, history=state["history"], when=lambda v: kst(v, "%m-%d %H:%M") + " KST")
+        hist = [dict(e, cat=c, brief=b) for e in state["history"] for c, b in [ko_classify(e)]]
         return page(request, "milestone.html", {
-            "ko_lines": ko_lines,
+            "ko_lines": ko_lines, "hist": hist, "ko_counts": ko_counts(state["history"]),
             "snap": snap, "m": m, "stages": stages, "items": items,
             "problems": [i for i in issues if i["type"] == "parse"], "gaps": gaps,
             "runs": runs, "active": active, "next_stage": nxt, "can_run": executor is not None,

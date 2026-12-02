@@ -77,3 +77,67 @@ def explain(*, key: str, title: str, status: Optional[str], stage: Optional[str]
                 bits.append(str(h["note"])[:90])
             out.append(f"  {when(h['at'])} · " + " · ".join(bits))
     return out
+
+
+# -- the progress of a milestone, one short line per event -------------------------------------
+
+import re
+
+# Event kinds that are the runner's own bookkeeping keep their plain name.
+PLAIN = {"imported": "가져옴", "opened": "열림", "session-start": "run 시작", "session-end": "run 종료", "paused": "일시정지",
+         "resumed": "재개", "landed": "dev 병합", "pushed": "푸시", "closed": "종료", "status": "상태 변경"}
+# Keyword rules for a free-text note (first match wins; an inference, shown as one).
+_RULES = [
+    ("폐기", re.compile(r"(?i)discard|abandon|dropped|drop(?:ped)? the|폐기|철회|reverted|(?<![-\\w])unlanded")),
+    ("가설 반박됨", re.compile(r"(?i)refut|rejected|disproved|bar missed|missed|not met|falsif|반박|기준 미달|미달")),
+    ("검증됨", re.compile(r"(?i)confirm|verified|holds|passed|met the bar|검증|확인됨|통과")),
+    ("가설", re.compile(r"(?i)hypothes|premise|assum|expect|가설|전제")),
+    ("오류", re.compile(r"(?i)error|fail|panic|crash|broke|bug|오류|실패|깨짐")),
+    ("측정", re.compile(r"(?i)measur|bench|p50|p99|latency|throughput|\bms\b|qps|측정")),
+    ("개선", re.compile(r"(?i)improv|faster|reduc|speed|optimi|개선|단축|절감")),
+    ("구현", re.compile(r"(?i)implement|added|built|wrote|landed|구현|추가")),
+]
+CATS = ("구현", "개선", "측정", "오류", "가설", "검증됨", "가설 반박됨", "폐기")
+_SENT = re.compile(r"(?<=[.;])\s|\s—\s|\s\|\s")
+
+
+def brief(note: Optional[str], n: int = 90) -> str:
+    """The first clause of a note, cut with an ellipsis."""
+    s = re.sub(r"\s+", " ", str(note or "")).strip()
+    s = re.sub(r"^CORRECTION .*?UTC:\s*", "", s)
+    s = _SENT.split(s, 1)[0].rstrip(";,:")
+    return s if len(s) <= n else s[: n - 1].rstrip() + "…"
+
+
+def classify(e: dict) -> tuple[str, str]:
+    """(category, short text) for one status event. The category is a keyword reading of the event, not a record."""
+    kind, note = e.get("kind", ""), e.get("note")
+    stage = e.get("stage") or ""
+    text = brief(note)
+    if kind == "stage-started":
+        return "구현", f"{stage} 구현 시작"
+    if kind == "stage-landed":
+        return "검증됨", f"{stage} 게이트 통과, 반영" + (f": {text}" if text else "")
+    if kind == "stage-unlanded":
+        return "폐기", f"{stage} 반영 정정(반영되지 않음)" + (f": {text}" if text else "")
+    if kind == "stage-stopped":
+        cat = next((c for c, rx in _RULES if c in ("가설 반박됨", "폐기") and rx.search(str(note or ""))), "오류")
+        return cat, f"{stage} 중지" + (f": {text}" if text else "")
+    if kind == "status" and e.get("status") == "abandoned":
+        return "폐기", "마일스톤 폐기" + (f": {text}" if text else "")
+    if kind == "note":
+        for c, rx in _RULES:
+            if rx.search(str(note or "")):
+                return c, text
+        return "메모", text
+    return "", PLAIN.get(kind, kind) + (f": {text}" if text and kind in ("paused", "resumed", "closed", "session-end", "session-start") else "")
+
+
+def progress_counts(history: list) -> list[tuple[str, int]]:
+    """How many events of each category, in the fixed order, zero ones left out."""
+    n: dict[str, int] = {}
+    for e in history:
+        c = classify(e)[0]
+        if c:
+            n[c] = n.get(c, 0) + 1
+    return [(c, n[c]) for c in CATS if n.get(c)]

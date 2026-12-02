@@ -462,3 +462,10 @@ summary, label[for], label:has(> input[type="checkbox"]), label:has(> input[type
 .publish-actions button, .publish-actions button:hover { cursor: pointer; }
 .publish-actions button:disabled { cursor: not-allowed; opacity: 0.5; }
 .publish-log { max-height: 40vh; overflow: auto; margin: var(--s2) 0 0; padding: var(--s2); background: var(--sunken); font-size: 0.78rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+/* Milestone history: a short category and line per event */
+.prog-counts { margin: var(--s2) 0; font-size: 0.86rem; }
+.cat { display: inline-block; padding: 0 6px; border-radius: 8px; background: var(--sunken); font-size: 0.78rem; margin-right: 4px; }
+.prog-counts .cat { margin-left: 4px; }
+.note-more { display: inline; }
+.note-more summary { cursor: pointer; display: inline; }

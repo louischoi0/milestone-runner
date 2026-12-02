@@ -27,3 +27,19 @@ def test_idle_and_closed_and_history():
 def test_active_session_dict():
     t = "\n".join(base(active={"state": "running", "started_at": 1, "id": 7, "model": "fable"}))
     assert "세션이 실행 중입니다" in t and "run 7" in t and "fable" in t
+
+
+def test_events_get_a_category_and_a_short_line():
+    from runner.web.ko_status import classify, progress_counts
+    assert classify({"kind": "stage-started", "stage": "DY-S1"}) == ("구현", "DY-S1 구현 시작")
+    assert classify({"kind": "stage-landed", "stage": "DY-S1"})[0] == "검증됨"
+    c, t = classify({"kind": "stage-stopped", "stage": "DY-S2", "note": "DY-R6 bar missed at the premise run: p99 2,779 ms against 10 ms; not landed"})
+    assert c == "가설 반박됨" and t == "DY-S2 중지: DY-R6 bar missed at the premise run: p99 2,779 ms against 10 ms"
+    assert classify({"kind": "stage-stopped", "stage": "X-S1", "note": "build broke"})[0] == "오류"
+    assert classify({"kind": "note", "note": "measured p99 41 ms"})[0] == "측정"
+    assert classify({"kind": "note", "note": "improved scan 2x"})[0] == "개선"
+    assert classify({"kind": "note", "note": "hello"})[0] == "메모"
+    assert classify({"kind": "imported"}) == ("", "가져옴") and classify({"kind": "session-start", "note": "run 5"})[1].startswith("run 시작")
+    assert classify({"kind": "stage-unlanded", "stage": "GB-S4"})[0] == "폐기"
+    h = [{"kind": "stage-started", "stage": "A"}, {"kind": "stage-landed", "stage": "A"}, {"kind": "opened"}, {"kind": "stage-started", "stage": "B"}]
+    assert progress_counts(h) == [("구현", 2), ("검증됨", 1)]
