@@ -706,3 +706,81 @@ def test_the_time_limit_counts_per_stage_session(world):
         assert succ.rotate_why == "rotation" and ex.runs[succ.successor].generation == 1
         await end(ex)
     asyncio.run(go())
+
+
+# -- heartbeat ---------------------------------------------------------------------------------------
+
+def test_an_idle_session_gets_a_heartbeat_and_stays_idle(world):
+    async def work(s):
+        await s.out.put(say("Which of A or B? I wait for the operator."))
+        await s.out.put(result())
+    Session.work = work
+
+    async def go():
+        ex = world(session_max_s=0, heartbeat_s=0.3)
+        run = await start(ex, auto_gate=False)
+        await until(lambda: run.heartbeats >= 2, timeout=3)
+        s = Session.made[0]
+        beats = [q for _, q in s.queries if q.startswith("HEARTBEAT from the milestone runner")]
+        assert len(beats) >= 2 and "no tool call" in beats[0]
+        await until(lambda: not run.heartbeat_open)
+        assert run.state == "idle" and run.outcome == "turn ended; waiting for the operator"
+        assert run.auto_continues == 0
+        await end(ex)
+    asyncio.run(go())
+
+
+def test_no_heartbeat_while_a_turn_runs_or_when_switched_off(world):
+    async def work(s):
+        await s.think(30)
+    Session.work = work
+
+    async def go():
+        ex = world(session_max_s=0, heartbeat_s=0.2)
+        run = await start(ex)
+        await asyncio.sleep(0.7)
+        assert run.heartbeats == 0
+        await end(ex)
+        ex = world(session_max_s=0, heartbeat_s=0)
+        Session.work = staticmethod(lambda s: _wait_line(s))
+        run = await start(ex, auto_gate=False)
+        await asyncio.sleep(0.6)
+        assert run.heartbeats == 0
+        await end(ex)
+    asyncio.run(go())
+
+
+async def _wait_line(s):
+    await s.out.put(say("waiting"))
+    await s.out.put(result())
+
+
+def test_an_operator_prompt_during_a_heartbeat_waits_for_its_answer(world):
+    async def work(s):
+        await s.out.put(say("waiting"))
+        await s.out.put(result())
+    Session.work = work
+
+    async def slow_answer(self):
+        await asyncio.sleep(0.3)
+        await self.out.put(say("STAGE ZZ-S1 landed is where it stands"))
+        await self.out.put(result())
+
+    async def go():
+        ex = world(session_max_s=0, heartbeat_s=0.2)
+        Session._answer = slow_answer
+        try:
+            run = await start(ex, auto_gate=False)
+            await until(lambda: run.heartbeat_open)
+            await run.commands.put(("prompt", "take B"))
+            await until(lambda: any(q == "take B" for _, q in Session.made[0].queries), timeout=3)
+            qs = [q for _, q in Session.made[0].queries]
+            assert qs.index("take B") > min(i for i, q in enumerate(qs) if q.startswith("HEARTBEAT"))
+            assert run.stage_done is None            # the heartbeat's text is not read as the work's markers
+        finally:
+            Session._answer = ORIG_ANSWER
+        await end(ex)
+    asyncio.run(go())
+
+
+ORIG_ANSWER = Session._answer

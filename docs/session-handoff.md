@@ -46,6 +46,20 @@ How H-D4 and H-D5 are built (`runner/executor.py`):
   counts the sessions of one stage: it starts again at 0 at each stage.
 - A job of one stage (`sid` not `ALL`) is unchanged: it ends at its stage.
 
+Operator, 2026-12-02: **H-D6** — the runner sends each session a heartbeat
+every 4 minutes that checks where the work stands, so the prompt cache is kept.
+
+How H-D6 is built: an idle session (its turn ended; it waits for the operator)
+is sent `HEARTBEAT_PROMPT` when `RUNNER_HEARTBEAT_S` (240; `0` = off) has
+passed since its last turn ended. The answer is one status line: during that
+turn every tool call is denied, its text is not read for markers, and the
+run's state and outcome stay the wait they were. A prompt or an auto-gate
+continue that arrives during it goes in after the answer. No heartbeat is
+sent while a turn runs (each model call of the turn reads the cache itself),
+during a handoff, or after the end marker. Not covered: a single tool call
+longer than 5 minutes (a build, the suite) inside a turn; the CLI is waiting
+on the tool, and no prompt reaches the model before it ends.
+
 CLA's readings, recorded as readings:
 
 - **H-D2 is built wider than its words.** Whatever tool call is in flight at

@@ -97,6 +97,13 @@ STAGE_PROMPT = (
     "build, a test run or a measurement that you started is still running - a background command "
     "included - let it finish and record its result where you would have recorded it.{running} When nothing "
     "of yours is running any more: " + HANDOFF_BODY + " The handoff's last line is `" + HANDOFF_DONE + "`.")
+# Sent to an idle session every Limits.heartbeat_s (4 minutes), so the prompt cache (5-minute life)
+# stays warm while it waits for the operator; its answer is one status line and nothing else.
+HEARTBEAT_PROMPT = (
+    "HEARTBEAT from the milestone runner (not the operator; nothing is asked of you and nothing is wrong): "
+    "answer with one line of where the work stands - the stage, the last step done, what it waits for. Do "
+    "nothing else in this turn: no tool call, no change to any file, branch or state, and do not continue "
+    "the work. What you were waiting for, you still wait for.")
 HANDOFF_SETTLE_S = 20.0         # a turn ended without the handoff: this long for the next turn to begin
 HANDOFF_TURN_MIN_S = 600.0      # the handoff's least time, whatever waiting came before it
 HANDOFF_MIN_CHARS = 200         # less text than this is no handoff: it is taken by resuming the session
@@ -144,6 +151,7 @@ class Limits:
     # At most this long after the mark for what is in flight to end (a build,
     # a test, a measurement); then the turn is interrupted anyway.
     session_wait_s: int = 90 * 60
+    heartbeat_s: int = 4 * 60            # an idle session is sent HEARTBEAT_PROMPT this often; 0 = never
     # Sessions in a row on one job; the last one is not handed off (it ends
     # at the limits above). 0 = no cap.
     max_sessions: int = 8
@@ -218,6 +226,10 @@ class Run:
     rotate: Optional[str] = None         # due -> asked -> written | failed; "off" = not this session
     rotate_why: str = "rotation"         # rotation (the time limit) | stage (the session's stage landed)
     stage_done: Optional[str] = None     # whole-milestone run: the stage this session landed
+    heartbeat_open: bool = False         # the turn running is the runner's heartbeat (HEARTBEAT_PROMPT)
+    heartbeats: int = 0
+    held: list = field(default_factory=list)     # commands that arrived during a heartbeat turn
+    idle_outcome: Optional[str] = None   # the outcome shown before the heartbeat, shown again after it
     rotate_since: float = 0.0
     asked_at: float = 0.0
     handoff_parts: list = field(default_factory=list)   # the text of the turn that is running, since the ask
@@ -618,6 +630,9 @@ class Executor:
         from claude_agent_sdk import PermissionResultAllow, PermissionResultDeny
 
         async def cb(tool: str, inp: dict, ctx) -> Any:
+            if run.heartbeat_open:
+                return PermissionResultDeny(message="This is the runner's heartbeat turn: no tool call; answer "
+                                                    "with one status line and end the turn.")
             d: Decision = tool_decision(tool, inp)
             what = describe(tool, inp)
             if d.action == "allow":
@@ -807,7 +822,7 @@ class Executor:
                     if not msg.parent_tool_use_id and run.rotate == "asked":
                         if b.text.strip():      # the handoff turn: its text is the handoff, not the work's markers
                             run.handoff_parts.append(b.text)
-                    elif not msg.parent_tool_use_id:
+                    elif not msg.parent_tool_use_id and not run.heartbeat_open:
                         for kind, kw in self._markers(run, b.text):
                             await self._record(run, kind, **kw)
                     await self._emit(run, "text", text=b.text, sub=bool(msg.parent_tool_use_id))
@@ -846,6 +861,16 @@ class Executor:
             run.inflight.clear()
             run.turn_open, run.turn_ended_at = False, time.monotonic()
             await self._cost_warning(run, msg.total_cost_usd)
+            if run.heartbeat_open:
+                # The heartbeat's answer: the session waits as before; what arrived meanwhile goes on now.
+                run.heartbeat_open = False
+                await self._set(run, state="idle", cost=msg.total_cost_usd, turns=msg.num_turns,
+                                outcome=run.idle_outcome)
+                for c in run.held:
+                    await run.commands.put(c)
+                run.held = []
+                self._poke(run)
+                return
             if run.rotate == "asked":
                 # A turn ended after the handoff was asked for. With the closing line it is the
                 # handoff; without, the session waits for what it left running, or this was the
@@ -926,6 +951,22 @@ class Executor:
         await self._set(run, state="running", outcome=f"{self._why_words(run)}: the handoff is asked for")
         run.turn_open = True
         await client.query(ask)
+
+    def _heartbeat_due(self, run: Run) -> Optional[float]:
+        """Seconds until the next heartbeat of an idle session; None when none is to be sent:
+        switched off, a turn running, a handoff under way, the work finished."""
+        if (self.limits.heartbeat_s <= 0 or run.state != "idle" or run.turn_open or run.heartbeat_open
+                or run.rotate is not None or run.finished_marker is not None or run.stage_done
+                or not run.turn_ended_at):
+            return None
+        return run.turn_ended_at + self.limits.heartbeat_s - time.monotonic()
+
+    async def _heartbeat(self, run: Run, client) -> None:
+        run.heartbeat_open, run.idle_outcome = True, run.outcome
+        run.heartbeats += 1
+        await self._emit(run, "operator", text=HEARTBEAT_PROMPT, auto=True, heartbeat=True)
+        run.turn_open = True            # the run's state stays idle: it is still the wait it was in
+        await client.query(HEARTBEAT_PROMPT)
 
     def _why_words(self, run: Run) -> str:
         if run.rotate_why == "stage":
@@ -1080,6 +1121,12 @@ class Executor:
                         timeout = min(timeout, 1.0)     # a handoff is under way: its steps are timed
                     else:
                         timeout = min(timeout, 30)
+                    beat = self._heartbeat_due(run)
+                    if beat is not None:
+                        if beat <= 0:
+                            await self._heartbeat(run, client)
+                            continue
+                        timeout = min(timeout, max(0.05, beat))
                     get = asyncio.create_task(run.commands.get())
                     pk = asyncio.create_task(run.poke.wait())
                     done, _ = await asyncio.wait({get, rd, pk}, timeout=timeout,
@@ -1098,6 +1145,9 @@ class Executor:
                         get.cancel()
                         continue
                     cmd, arg = get.result()
+                    if run.heartbeat_open and cmd in ("prompt", "auto", "auto_gate"):
+                        run.held.append((cmd, arg))     # after the heartbeat's one-line answer
+                        continue
                     if (run.rotate == "due" and run.state in ("idle", "interrupted")
                             and run.finished_marker is None
                             and (cmd == "prompt" or (cmd == "auto" and run.auto_gate and run.state == "idle"))):
@@ -1234,6 +1284,7 @@ def limits_from_env() -> Limits:
         max_wall_s=int(os.environ.get("RUNNER_MAX_WALL_S", str(4 * 3600))),
         session_max_s=int(os.environ.get("RUNNER_SESSION_MAX_S", str(2 * 3600))),
         session_wait_s=int(os.environ.get("RUNNER_SESSION_WAIT_S", str(90 * 60))),
+        heartbeat_s=int(os.environ.get("RUNNER_HEARTBEAT_S", str(4 * 60))),
         max_sessions=int(os.environ.get("RUNNER_MAX_SESSIONS", "8")),
         stage_test_min=int(os.environ.get("RUNNER_STAGE_TEST_MIN", "25")),
         milestone_test_min=int(os.environ.get("RUNNER_MILESTONE_TEST_MIN", "80")),
