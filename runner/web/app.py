@@ -31,7 +31,7 @@ from ..hub import Refused
 from .. import chat, wire
 from ..overview import overview as overview_of
 from ..msstate import EventError, MsState
-from .ko_status import classify as ko_classify, explain as ko_explain, progress_counts as ko_counts
+from .ko_status import classify as ko_classify, progress_counts as ko_counts
 from .publish import Publisher
 
 HERE = Path(__file__).parent
@@ -505,25 +505,9 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
         nxt = next((s for s in stages if s["planned"] and not s["landed"]), None)
         active = executor.active_for(key) if executor else None
         queued = [i for i in store.queue_items(("queued", "running")) if i["mkey"] == key] if scheduler else []
-        where, last_item = None, None
-        if scheduler:
-            waiting = store.queue_items(("queued",))
-            mine = next((i for i in waiting if i["mkey"] == key), None)
-            if mine is not None:
-                rank = 1 + sum(1 for i in waiting if i.get("queue", 0) == mine.get("queue", 0) and i is not mine
-                               and (i["position"], i["id"]) < (mine["position"], mine["id"]))
-                where = {"queue": labels[mine.get("queue", 0)] if mine.get("queue", 0) < len(labels) else mine.get("queue", 0),
-                         "rank": rank}
-            done = sorted((i for i in store.queue_items(("done", "failed", "stopped", "removed")) if i["mkey"] == key),
-                          key=lambda i: i["ended_at"] or i["added_at"], reverse=True)
-            last_item = done[0] if done else None
-        ko_lines = ko_explain(
-            key=key, title=m["title"], status=state["status"] or m.get("eff_status"), stage=state["stage"],
-            stages=stages, landed=state["landed"], open_items=m.get("open_items") or 0, where=where, active=active,
-            last_item=last_item, history=state["history"], when=lambda v: kst(v, "%m-%d %H:%M") + " KST")
         hist = [dict(e, cat=c, brief=b) for e in state["history"] for c, b in [ko_classify(e)]]
         return page(request, "milestone.html", {
-            "ko_lines": ko_lines, "hist": hist, "ko_counts": ko_counts(state["history"]),
+            "hist": hist, "ko_counts": ko_counts(state["history"]),
             "snap": snap, "m": m, "stages": stages, "items": items,
             "problems": [i for i in issues if i["type"] == "parse"], "gaps": gaps,
             "runs": runs, "active": active, "next_stage": nxt, "can_run": executor is not None,
