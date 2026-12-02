@@ -448,3 +448,6 @@ summary, label[for], label:has(> input[type="checkbox"]), label:has(> input[type
 .chat-form textarea { width: 100%; box-sizing: border-box; resize: vertical; }
 .chat-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s3); margin-top: var(--s2); }
 .chat-row .primary { margin-left: auto; }
+
+/* Milestone page: the runner status in Korean */
+.ko-lines p { margin: 0 0 var(--s2); white-space: pre-wrap; overflow-wrap: anywhere; font-size: 0.92rem; }
