@@ -549,7 +549,7 @@ def test_board_has_a_progress_area_above_the_queue_cards():
                          model=None, model_used=None, queue=0, finished_marker=None)], runs={}, apikey=None)
     cfg = dataclasses.replace(config_mod.load(), api_key=None, web_host="127.0.0.1")
     html = TestClient(create_app(cfg, Store2(), None, start_sync=False, executor=ex, scheduler=Sched())).get("/").text
-    assert html.index('id="progress"') < html.index('id="scheduler"')
+    assert html.index('id="scheduler"') < html.index('id="progress"') < html.index('id="chat"')   # queues, then Progress, then the assistant
     sec = html.split('id="progress"')[1].split("</section>")[0]
     lines = [l for l in sec.split("<li>")[1:]]
     assert len(lines) == 2 and "XX" not in sec
