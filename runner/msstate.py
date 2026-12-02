@@ -25,7 +25,7 @@ from typing import Any, Optional
 from .parser import STATUSES
 from .store import Store, mkey_id
 
-KINDS = ("imported", "opened", "paused", "resumed", "stage-started", "stage-landed", "stage-stopped",
+KINDS = ("imported", "opened", "paused", "resumed", "stage-started", "stage-landed", "stage-unlanded", "stage-stopped",
          "closed", "landed", "pushed", "note", "status", "session-start", "session-heartbeat", "session-end")
 CLOSED = ("closed", "closed-narrow", "closed-paper", "abandoned")
 SOURCES = ("runner", "session", "import", "operator")
@@ -145,6 +145,9 @@ class MsState:
                     landed.append(stage)
                 if new.get("stage") == stage:
                     new["stage"] = None
+            elif kind == "stage-unlanded":       # a correction: the stage was recorded as landed by mistake
+                landed = [x for x in landed if x != stage]
+                new["stage"] = new.get("stage") or stage
             elif kind == "closed":
                 new["status"], new["stage"] = status, None
             elif kind == "status":

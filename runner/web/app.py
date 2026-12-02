@@ -23,12 +23,12 @@ from fastapi.templating import Jinja2Templates
 
 from ..config import Config
 from ..parser import NOT_CLOSED, STATUSES
-from ..store import Store, StoreError
+from ..store import Store, StoreError, escape
 from ..sync import Syncer
 from ..executor import ACTIVE_STATES, ALL_STAGES, MODEL_ALIASES, Executor, check_model
 from ..scheduler import QueueSet, Scheduler, queue_label
 from ..hub import Refused
-from .. import wire
+from .. import chat, wire
 from ..overview import overview as overview_of
 from ..msstate import EventError, MsState
 
@@ -149,6 +149,12 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
     worker_tokens = {q: tok for q, tok in cfg.worker_tokens.items()
                      if len(tok) >= 24 and tok != cfg.api_key and 0 <= q < n_queues}
     msync_tokens = [wire.msync_token(tok) for tok in worker_tokens.values()]
+    # The assistant process (runner/assistant.py) is not an operator either: its token opens /api/assistant/ only.
+    assistant_token = cfg.assistant_token if len(cfg.assistant_token) >= 24 and cfg.assistant_token != cfg.api_key else ""
+
+    def assistant_ok(request: Request) -> bool:
+        tok = (request.headers.get("x-assistant-token") or "").encode()
+        return bool(tok and assistant_token) and hmac.compare_digest(tok, assistant_token.encode())
 
     def worker_queue(request: Request) -> Optional[int]:
         tok = (request.headers.get(wire.TOKEN_HEADER) or "").encode()
@@ -230,6 +236,11 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
             else:
                 request.state.queue = q
                 resp = await call_next(request)
+        elif path.startswith("/api/assistant/"):
+            if assistant_ok(request):
+                resp = await call_next(request)
+            else:
+                resp = JSONResponse({"error": "missing or wrong assistant token"}, status_code=401)
         elif not public and not authorised(request):
             if path.startswith("/api/") or path == "/events" or \
                     request.headers.get("accept", "").startswith("application/json"):
@@ -444,6 +455,7 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
             "active": act, "scheds": qs, "sched_runs": sched_runs, "qtag": qtag, "live_keys": live_keys,
             "titles": titles, "ext_sessions": ext,
             "left": left, "progress": progress_lines(ms, qs, act),
+            "chat_models": chat.MODELS, "chat_default": chat.DEFAULT_MODEL,
         })
 
     # -- W2 milestone ------------------------------------------------------
@@ -570,13 +582,9 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
             raise HTTPException(409, "this process has no scheduler")
         return scheduler
 
-    @app.post("/m/{key}/queue")
-    async def into_queue(key: str, sid: str = Form(..., max_length=32), note: str = Form("", max_length=4000),
-                         auto_gate: str = Form("off"), model: str = Form("", max_length=64),
-                         billing: str = Form("subscription", max_length=16),
-                         queue: str = Form("0", max_length=4)):
+    async def enqueue_job(key: str, sid: str, note: str, auto_gate: bool, model: str, billing: str, qn: int) -> None:
+        """Queues a milestone's work; HTTPException says why not."""
         sc = need_scheduler()
-        qn = parse_queue(queue)
         snap = snapshot()
         m = await asyncio.to_thread(store.milestone, snap["id"], key)
         if m is None or not m["order_path"]:
@@ -589,10 +597,19 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
         except ValueError as e:
             raise HTTPException(400, str(e))
         try:
-            await sc.enqueue(queue=qn, mkey=key, mid=m["mid"], scope=sid, auto_gate=auto_gate == "on",
+            await sc.enqueue(queue=qn, mkey=key, mid=m["mid"], scope=sid, auto_gate=auto_gate,
                              note=note, model=model, billing=billing)
         except ValueError as e:
             raise HTTPException(409 if "already" in str(e) else 400, str(e))
+
+    @app.post("/m/{key}/queue")
+    async def into_queue(key: str, sid: str = Form(..., max_length=32), note: str = Form("", max_length=4000),
+                         auto_gate: str = Form("off"), model: str = Form("", max_length=64),
+                         billing: str = Form("subscription", max_length=16),
+                         queue: str = Form("0", max_length=4)):
+        need_scheduler()
+        qn = parse_queue(queue)
+        await enqueue_job(key, sid, note, auto_gate == "on", model, billing, qn)
         return RedirectResponse(f"/queue#queue-{qn}", status_code=303)
 
     @app.get("/queue", response_class=HTMLResponse)
@@ -866,6 +883,257 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
         except (EventError, ValueError) as e:
             raise HTTPException(400, str(e))
         return v
+
+    # -- the assistant (runner/chat.py) -------------------------------------
+
+    chat_lock = threading.Lock()
+    chat_last = [0]
+    action_lock = asyncio.Lock()
+
+    def new_chat_id() -> int:
+        with chat_lock:                     # milliseconds since the epoch (a key is at most 2**48 - 1), never reused
+            chat_last[0] = max(int(time.time() * 1000), chat_last[0] + 1)
+            return chat_last[0]
+
+    def chat_json(m: dict) -> dict:
+        try:
+            acts = json.loads(m["actions"]) if m.get("actions") else []
+        except ValueError:
+            acts = []
+        return {"id": str(m["id"]), "role": m["role"], "text": m["text"], "model": m.get("model"),
+                "state": m["state"], "at": m["created_at"].isoformat(), "actions": acts}
+
+    @app.get("/api/chat")
+    def api_chat():
+        msgs = [chat_json(m) for m in store.chat_messages()]
+        return {"messages": msgs, "models": [{"id": k, "name": v} for k, v in chat.MODELS],
+                "default": chat.DEFAULT_MODEL, "busy": any(m["state"] in ("pending", "working") for m in msgs),
+                "assistant": bool(assistant_token)}
+
+    @app.post("/api/chat")
+    async def api_chat_send(body: dict = Body(...)):
+        text = str(body.get("text", "")).strip()
+        model = str(body.get("model") or chat.DEFAULT_MODEL)
+        if not text or len(text) > chat.MAX_TEXT or len(escape(text).encode()) > 6200:
+            raise HTTPException(400, f"text is required (at most {chat.MAX_TEXT} characters)")
+        if model not in dict(chat.MODELS):
+            raise HTTPException(400, f"model is one of {', '.join(k for k, _ in chat.MODELS)}")
+        if not assistant_token:
+            raise HTTPException(503, "the assistant is not set up (RUNNER_ASSISTANT_TOKEN)")
+        if any(m["state"] in ("pending", "working") for m in await asyncio.to_thread(store.chat_messages)):
+            raise HTTPException(409, "the assistant is still answering the last question")
+        now = datetime.now(timezone.utc)
+        uid, aid = new_chat_id(), new_chat_id()
+        await asyncio.to_thread(store.chat_insert, {"id": uid, "role": "user", "text": text, "model": model,
+                                                    "state": "done", "created_at": now})
+        await asyncio.to_thread(store.chat_insert, {"id": aid, "role": "assistant", "text": "", "model": model,
+                                                    "state": "pending", "created_at": datetime.now(timezone.utc)})
+        return {"ok": True, "user": str(uid), "assistant": str(aid)}
+
+    @app.delete("/api/chat")
+    async def api_chat_clear():
+        """Clear: the whole conversation is deleted. An answer still being written is dropped with it."""
+        n = await asyncio.to_thread(store.chat_clear)
+        return {"ok": True, "deleted": n}
+
+    async def perform(kind: str, a: dict) -> str:
+        """Does one confirmed proposal, with the operator's authority, through the same code as the
+        pages and the API. Raises HTTPException / ValueError / KeyError / EventError with the reason."""
+        if kind in ("queue_pause", "queue_resume"):
+            q = parse_queue(a["queue"])
+            await need_scheduler().set_paused(kind == "queue_pause", queue=q)
+            return f"queue {q} {'paused' if kind == 'queue_pause' else 'resumed'}"
+        if kind == "queue_requeue":
+            await need_scheduler().requeue(a["item"])
+            return f"item {a['item']} is queued again"
+        if kind == "queue_dequeue":
+            await need_scheduler().remove(a["item"])
+            return f"item {a['item']} is out of its queue"
+        if kind == "queue_move":
+            await need_scheduler().move(a["item"], -1 if a["dir"] == "up" else 1)
+            return f"item {a['item']} moved {a['dir']}"
+        if kind == "queue_add":
+            qn = parse_queue(a["queue"])
+            await enqueue_job(a["mkey"].upper(), a.get("scope") or ALL_STAGES, a.get("note", ""),
+                              bool(a.get("auto_gate", False)), a.get("model", ""), "subscription", qn)
+            return f"{a['mkey'].upper()} is queued in queue {qn}"
+        if kind == "run_stop":
+            await command(need_executor().stop(live_or_409(a["run"])))
+            return f"run {a['run']} is stopping"
+        if kind == "run_prompt":
+            await command(need_executor().send(live_or_409(a["run"]), a["text"]))
+            return f"run {a['run']} was sent the prompt"
+        if kind == "ms_event":
+            kw = {k: a[k] for k in ("stage", "status") if a.get(k)}
+            await asyncio.to_thread(ms.apply, a["mkey"].upper(), a["kind"], source="operator",
+                                    note=(a["note"] + " (via the assistant)")[:1000], **kw)
+            return f"{a['kind']} recorded on {a['mkey'].upper()}"
+        raise ValueError(f"unknown action {kind}")
+
+    @app.post("/api/chat/{mid}/actions/{n}")
+    async def api_chat_action(mid: int, n: int, body: dict = Body(...)):
+        """Confirm or dismiss one proposal of an answer. Only a proposal still `proposed` can be acted on, once."""
+        do = body.get("do")
+        if do not in ("confirm", "dismiss"):
+            raise HTTPException(400, "do is confirm or dismiss")
+        async with action_lock:
+            m = await asyncio.to_thread(store.chat_get, mid)
+            acts = json.loads(m["actions"]) if m and m.get("actions") else []
+            act = next((x for x in acts if x["n"] == n), None)
+            if act is None:
+                raise HTTPException(404, "no such proposal")
+            if act["state"] != "proposed":
+                raise HTTPException(409, f"the proposal is already {act['state']}")
+            if do == "dismiss":
+                act["state"], act["result"] = "dismissed", None
+            else:
+                act["state"] = "confirmed"          # stored first: a second click cannot run it twice
+                await asyncio.to_thread(store.chat_update, mid, actions=json.dumps(acts, separators=(",", ":")))
+                try:
+                    act["result"] = await perform(act["kind"], chat.check_action(act["kind"], act["args"]))
+                    act["state"] = "done"
+                except HTTPException as e:
+                    act["state"], act["result"] = "failed", str(e.detail)
+                except (ValueError, KeyError, EventError, RuntimeError) as e:
+                    act["state"], act["result"] = "failed", str(e.args[0] if e.args else e)
+                act["result"] = (act["result"] or "")[:200]
+            await asyncio.to_thread(store.chat_update, mid, actions=json.dumps(acts, separators=(",", ":")))
+        return {"ok": True, "action": act}
+
+    # What the assistant process does with main: take a question, report progress and the answer, read state.
+
+    @app.post("/api/assistant/recover")
+    async def assistant_recover():
+        """The assistant process starts: an answer it left unfinished is closed with an error."""
+        n = 0
+        for m in await asyncio.to_thread(store.chat_messages):
+            if m["role"] == "assistant" and m["state"] == "working":
+                await asyncio.to_thread(store.chat_update, m["id"], state="error",
+                                        text=(m["text"] + "\n\n" if m["text"] else "") +
+                                        "(the assistant restarted before it finished; ask again)")
+                n += 1
+        return {"ok": True, "closed": n}
+
+    @app.post("/api/assistant/next")
+    async def assistant_next():
+        msgs = await asyncio.to_thread(store.chat_messages)
+        pend = next((m for m in msgs if m["role"] == "assistant" and m["state"] == "pending"), None)
+        if pend is None:
+            return {}
+        hist = [{"role": m["role"], "text": m["text"]} for m in msgs
+                if m["id"] < pend["id"] and m["state"] == "done" and m["text"].strip()]
+        hist = hist[-chat.HISTORY_MAX_MSGS:]
+        while len(hist) > 1 and sum(len(h["text"]) for h in hist) > chat.HISTORY_MAX_CHARS:
+            hist.pop(0)
+        await asyncio.to_thread(store.chat_update, pend["id"], state="working")
+        return {"id": str(pend["id"]), "model": pend.get("model") or chat.DEFAULT_MODEL, "history": hist}
+
+    @app.post("/api/assistant/{mid}/progress")
+    async def assistant_progress(mid: int, body: dict = Body(...)):
+        m = await asyncio.to_thread(store.chat_get, mid)
+        if m is None or m["state"] != "working":
+            return {"ok": False}                    # cleared meanwhile, or already closed
+        await asyncio.to_thread(store.chat_update, mid, text=str(body.get("text", ""))[:20000])
+        return {"ok": True}
+
+    @app.post("/api/assistant/{mid}/done")
+    async def assistant_done(mid: int, body: dict = Body(...)):
+        m = await asyncio.to_thread(store.chat_get, mid)
+        if m is None or m["state"] not in ("working", "pending"):
+            return {"ok": False}
+        text = str(body.get("text", "")).strip()
+        err = body.get("error")
+        acts = []
+        for n, a in enumerate(body.get("actions") or []):
+            try:
+                kind, args = str(a.get("kind")), chat.check_action(str(a.get("kind")), a.get("args") or {})
+            except (ValueError, AttributeError) as e:
+                text += f"\n\n(a proposal was dropped: {e})"
+                continue
+            acts.append({"n": len(acts), "kind": kind, "args": args, "reason": str(a.get("reason", ""))[:300],
+                         "label": chat.describe_action(kind, args), "state": "proposed", "result": None})
+        raw = json.dumps(acts, separators=(",", ":"))
+        while len(escape(raw).encode()) > 1300 and acts:      # the column holds 1400 bytes, escaped
+            acts.pop()
+            raw = json.dumps(acts, separators=(",", ":"))
+        await asyncio.to_thread(store.chat_update, mid, text=text or ("(no answer)" if not err else ""),
+                                state="error" if err else "done", actions=raw if acts else None)
+        if err:
+            await asyncio.to_thread(store.chat_update, mid, text=(text + "\n\n" if text else "") + f"Error: {err}"[:900])
+        return {"ok": True}
+
+    def kst_s(v):
+        return (kst(v, "%m-%d %H:%M:%S") + " KST") if v else None
+
+    def item_view(i: dict) -> dict:
+        return {k: i.get(k) for k in ("id", "mkey", "scope", "state", "model", "billing", "auto_gate", "run_id",
+                                      "resume_of", "outcome")} | {"ended": kst_s(i.get("ended_at"))}
+
+    @app.get("/api/assistant/read/queues")
+    def assistant_read_queues():
+        out = []
+        for st in scheds() or []:
+            p = st.get("pause") or {}
+            it = p.get("item") or {}
+            out.append({"queue": st["queue"], "name": st["label"], "online": st.get("online"), "state": st["state"],
+                        "paused": st["paused"],
+                        "pause": {"since": kst_s(p.get("at")), "caused_by": it.get("mkey"), "item_state": it.get("state")}
+                        if st["paused"] else None,
+                        "worker": st.get("worker"), "error": st.get("last_error"), "waiting_on": st.get("waiting_on"),
+                        "current": item_view(st["current"]) if st["current"] else None,
+                        "queued": [item_view(i) for i in st["queued"]],
+                        "recent": [item_view(i) for i in (st.get("history") or [])[:5]]})
+        return {"queues": out}
+
+    @app.get("/api/assistant/read/progress")
+    def assistant_read_progress():
+        snap = snapshot()
+        ms_rows = store.milestones(snap["id"])
+        states = ms_states_safe()
+        for m in ms_rows:
+            st = states.get(m["key"])
+            m["eff_status"] = st["status"] if st else m["eff_status"]
+            m["stage_now"] = st["stage"] if st else None
+            m["stages_landed"] = len(st["landed"]) if st else 0
+        act = executor.active_runs() if executor else []
+        return {"milestones": [{"milestone": r["mkey"], "title": r["title"], "stage": r["stage"],
+                                "latest_record": kst_s(r["at"])} for r in progress_lines(ms_rows, scheds(), act)]}
+
+    @app.get("/api/assistant/read/milestone/{key}")
+    def assistant_read_milestone(key: str):
+        v = ms.view(key)
+        snap = snapshot()
+        m = store.milestone(snap["id"], key)
+        if v["status"] is None and m is None:
+            raise HTTPException(404, f"no milestone {key}")
+        stages = [{"stage": x["sid"], "title": (x.get("title") or "")[:80], "landed": bool(x.get("landed"))}
+                  for x in store.stages(snap["id"], key)] if m else []
+        queued = [{"queue": st["queue"], "name": st["label"], "where": "running" if (st["current"] or {}).get("mkey") == key else "queued"}
+                  for st in scheds() or []
+                  if (st["current"] or {}).get("mkey") == key or any(i["mkey"] == key for i in st["queued"])]
+        return {"milestone": key, "title": m["title"] if m else None, "status": v["status"], "open_stage": v["stage"],
+                "landed": v["landed"], "stages": stages, "in_queue": queued,
+                "history": [{"at": kst_s(h["at"]), "kind": h["kind"], "stage": h.get("stage"), "commit": h.get("commit"),
+                             "status": h.get("status"), "source": h.get("source"), "note": (h.get("note") or "")[:200]}
+                            for h in v["history"][:15]]}
+
+    @app.get("/api/assistant/read/run/{run_id}")
+    def assistant_read_run(run_id: int):
+        lv = live(run_id)
+        row = lv.summary() if lv is not None else run_row(run_id)
+        evs = list(lv.events) if lv is not None else [json.loads(b) for b in store.events(run_id)]
+        keep = ("id", "mkey", "sid", "state", "outcome", "queue", "worker", "model", "billing", "turns", "cost",
+                "auto_gate", "started_at", "ended_at")
+        return {**{k: (kst_s(v) if k.endswith("_at") and v else v) for k, v in row.items() if k in keep},
+                "events_total": len(evs),
+                "last_events": [{"at": kst_s(e.get("ts")), "kind": e.get("kind"),
+                                 "text": str(e.get("text") or e.get("ask") or e.get("what") or e.get("name") or
+                                             e.get("outcome") or "")[:300]} for e in evs[-12:]]}
+
+    @app.get("/api/assistant/read/out_of_queue")
+    def assistant_read_left():
+        allg = left_all(scheds()) or {}
+        return {g: {"count": len(v), "latest": [item_view(i) for i in v[:10]]} for g, v in allg.items()}
 
     # -- JSON API ----------------------------------------------------------
 

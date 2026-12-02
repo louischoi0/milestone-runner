@@ -78,6 +78,12 @@ SCHEMA: dict[str, str] = {
     "ms_session": "id int64, mkey varchar(16), session varchar(64), source varchar(24), branch varchar(64) NULL, "
                   "worktree varchar(256) NULL, run_id int64 NULL, started_at timestamp, last_seen timestamp, "
                   "ended_at timestamp NULL, note varchar(256) NULL",
+    # The board's conversation with the assistant (runner/chat.py). state: pending | working | done | error;
+    # actions: the answer's proposals as JSON (stage A2).
+    # A cell is 16..4096 bytes wide and a row at most 8115 (found on v3.5.2), so a text is kept in two cells
+    # (text, text2) and the proposals' JSON in a third.
+    "chat_msg": "id int64, role varchar(16), text varchar(3200), text2 varchar(3200) NULL, model varchar(32) NULL, "
+                "state varchar(16), created_at timestamp, actions varchar(1400) NULL",
 }
 # Columns added to live tables later: a spare slot each (SPARE 8), nullable,
 # a string at most varchar(16) (sql.md, ALTER TABLE ... ADD COLUMN).
@@ -301,7 +307,8 @@ class Store:
     def tables(self) -> set[str]:
         return {r["name"] for r in self.query("SELECT name FROM sys.tables")}
 
-    RUN_TABLES = ("run", "event", "approval", "queue_item", "scheduler", "ms_state", "ms_event", "ms_session")
+    RUN_TABLES = ("run", "event", "approval", "queue_item", "scheduler", "ms_state", "ms_event", "ms_session",
+                  "chat_msg")
 
     def ensure_schema(self) -> list[str]:
         have = self.tables()
@@ -630,6 +637,54 @@ class Store:
 
     def approvals(self, run_id: int) -> list[dict]:
         return self.query("SELECT * FROM approval WHERE run = ? ORDER BY id", [p_int(run_id)])
+
+    # -- the assistant's conversation ---------------------------------------
+
+    CHAT_TEXT_BYTES = 6400          # two cells of 3200, escaped
+
+    @staticmethod
+    def _chat_join(rows: list[dict]) -> list[dict]:
+        for r in rows:
+            r["text"] = (r.get("text") or "") + (r.pop("text2", None) or "")
+        return rows
+
+    @staticmethod
+    def _chat_split(text: str) -> tuple[str, Optional[str]]:
+        parts = chunks(fit(text or "", Store.CHAT_TEXT_BYTES), 3200)
+        return (parts[0] if parts else ""), (parts[1] if len(parts) > 1 else None)
+
+    def chat_messages(self) -> list[dict]:
+        return self._chat_join(self.query("SELECT * FROM chat_msg ORDER BY id"))
+
+    def chat_get(self, mid: int) -> Optional[dict]:
+        rows = self._chat_join(self.query("SELECT * FROM chat_msg WHERE id = ?", [p_int(mid)]))
+        return rows[0] if rows else None
+
+    def chat_insert(self, m: dict) -> None:
+        t1, t2 = self._chat_split(m.get("text") or "")
+        self.execute("INSERT INTO chat_msg (id, role, text, text2, model, state, created_at, actions) "
+                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                     [p_int(m["id"]), p_text(m["role"]), p_text(t1), p_text(t2), p_text(m.get("model")),
+                      p_text(m.get("state", "done")), p_ts(m["created_at"]), p_text(m.get("actions"))])
+
+    def chat_update(self, mid: int, **f) -> None:
+        sets, params = [], []
+        if "text" in f:
+            t1, t2 = self._chat_split(f.pop("text") or "")
+            sets += ["text = ?", "text2 = ?"]
+            params += [p_text(t1), p_text(t2)]
+        for c in ("state", "actions", "model"):
+            if c in f:
+                sets.append(f"{c} = ?")
+                params.append(p_text(f[c]))
+        if sets:
+            self.execute("UPDATE chat_msg SET " + ", ".join(sets) + " WHERE id = ?", [*params, p_int(mid)])
+
+    def chat_clear(self) -> int:
+        ids = [r["id"] for r in self.query("SELECT id FROM chat_msg")]
+        for i in ids:
+            self.execute("DELETE FROM chat_msg WHERE id = ?", [p_int(i)])
+        return len(ids)
 
     # -- work queue ----------------------------------------------------------
 

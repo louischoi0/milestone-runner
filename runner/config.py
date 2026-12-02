@@ -35,6 +35,8 @@ class Config:
     queues: int = 2
     queue_labels: tuple = ("main server", "server 1")
     worker_tokens: dict = field(default_factory=dict)      # queue -> token
+    # The assistant process's token: opens /api/assistant/ only (runner/chat.py).
+    assistant_token: str = ""
 
     @property
     def mirror_dir(self) -> Path:
@@ -76,4 +78,5 @@ def load() -> Config:
                            for q in range(queues)),
         worker_tokens={q: os.environ[f"RUNNER_WORKER_TOKEN_{q}"] for q in range(queues)
                        if os.environ.get(f"RUNNER_WORKER_TOKEN_{q}")},
+        assistant_token=os.environ.get("RUNNER_ASSISTANT_TOKEN", ""),
     )

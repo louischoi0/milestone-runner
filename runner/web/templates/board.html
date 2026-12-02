@@ -34,6 +34,21 @@
   </ul>
   {% else %}<p class="muted">Nothing in progress, queued or paused.</p>{% endif %}
 </section>
+<section class="panel" id="chat">
+  <div class="sched-head"><h2>Assistant</h2>
+    <button type="button" class="small" id="chat-clear" title="Delete the whole conversation">Clear</button></div>
+  <div class="chat-log" id="chat-log" aria-live="polite"><p class="muted">Loading…</p></div>
+  <form class="chat-form" id="chat-form">
+    <textarea id="chat-text" rows="2" maxlength="2000" aria-label="Message to the assistant"
+              placeholder="Ask about the queues and the milestones, or ask for a change (it asks you to confirm)"></textarea>
+    <div class="chat-row">
+      <label class="inline-field">Model
+        <select id="chat-model" aria-label="Model">{% for k, n in chat_models %}<option value="{{ k }}"{{ ' selected' if k == chat_default }}>{{ n }}</option>{% endfor %}</select></label>
+      <span class="muted small" id="chat-msg" role="status"></span>
+      <button type="submit" class="primary" id="chat-send">Send</button>
+    </div>
+  </form>
+</section>
 {% endif %}
 {% for sched in scheds or [] %}
 {% set sfx = '' if sched.queue == 0 else '-' ~ sched.queue %}
@@ -145,7 +160,7 @@
   </div>
 </section>
 {% endif %}
-{% if scheds %}<script src="/static/board.js" defer></script>{% endif %}
+{% if scheds %}<script src="/static/board.js" defer></script><script src="/static/chat.js" defer></script>{% endif %}
 <section class="summary">
   <div><b>{{ total }}</b><span>milestones</span></div>
   <div><b>{{ not_closed }}</b><span>not closed</span></div>

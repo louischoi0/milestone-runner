@@ -8,6 +8,8 @@
   worker           one queue's worker: its scheduler flow and its Claude Code
                    sessions (RUNNER_QUEUE; see runner/worker.py). One per
                    queue: queue 0's on the main server, queue 1's on the other.
+  assistant        answers the board's input box (runner/assistant.py); it
+                   reaches main over HTTP with RUNNER_ASSISTANT_TOKEN.
 """
 
 from __future__ import annotations
@@ -87,9 +89,13 @@ def main(argv=None) -> int:
     sub.add_parser("check")
     sub.add_parser("serve")
     sub.add_parser("worker")
+    sub.add_parser("assistant")
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 
+    if args.cmd == "assistant":     # like a worker: main only
+        from .assistant import main as assistant_main
+        return assistant_main()
     if args.cmd == "worker":        # a worker reaches main only; it has no store and no mirror
         logging.getLogger("httpx").setLevel(logging.WARNING)     # one line per request otherwise
         from .worker import main as worker_main
