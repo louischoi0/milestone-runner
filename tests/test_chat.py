@@ -422,3 +422,8 @@ def test_every_pause_change_is_recorded_with_who_did_it(tmp_path):
     again = TestClient(create_app(cfg, store, None, start_sync=False, scheduler=Sched()))
     assert len(again.get("/api/scheduler/log", headers=BROWSER).json()["entries"]) == 3
     assert c.get("/api/scheduler/log", headers=ASSISTANT).status_code == 401
+
+
+def test_tests_do_not_write_into_the_live_runtime():
+    from pathlib import Path
+    assert Path(config_mod.load().data_dir).resolve() != (Path.home() / "bench-runs/orchestration/runtime").resolve()
