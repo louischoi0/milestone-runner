@@ -11,8 +11,9 @@ not overlap. mlock is the host-wide lock they take.
   mlock build   -- <command...>   shared: builds and tests run together,
                                   never during a measurement
 
-The command runs as a child; its exit status is mlock's. Exit 75 = the lock
-was not obtained within --wait-s (default 1800), and the command did not run.
+The command runs as a child; its exit status is mlock's. Waiting never ends
+in a failure: every --wait-s (default 1800) without the lock, mlock prints a
+warning on stderr and keeps waiting.
 The lock is a kernel flock: it ends with the command, or with the process if
 it is killed. A command that detaches leaves the lock.
 
@@ -31,16 +32,14 @@ from pathlib import Path
 POLL_S = 0.5
 
 
-def _lock(path: Path, how: int, deadline: float):
+def _lock(path: Path, how: int, warn):
     fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
     while True:
         try:
             fcntl.flock(fd, how | fcntl.LOCK_NB)
             return fd
         except BlockingIOError:
-            if time.monotonic() >= deadline:
-                os.close(fd)
-                return None
+            warn()
             time.sleep(POLL_S)
 
 
@@ -58,27 +57,25 @@ def main(argv=None) -> int:
         ap.error("no command")
     d = Path(os.environ.get("RUNNER_MLOCK_DIR") or Path.home() / "bench-runs" / "orchestration" / "mlock")
     d.mkdir(parents=True, exist_ok=True)
-    deadline = time.monotonic() + a.wait_s
+    start = time.monotonic()
+    state = {"next": start + a.wait_s}
+
+    def warn():
+        t = time.monotonic()
+        if t >= state["next"]:
+            state["next"] = t + a.wait_s
+            print(f"mlock: warning: still waiting for the host for a {a.mode} after {t - start:.0f} s; "
+                  "waiting on", file=sys.stderr, flush=True)
+
     # `gate` orders the waiters (a measurement is not starved by builds that
     # keep arriving); `host` is the lock itself.
     if a.mode == "measure":
-        gate = _lock(d / "gate", fcntl.LOCK_EX, deadline)
-        host = _lock(d / "host", fcntl.LOCK_EX, deadline) if gate is not None else None
-        if host is not None:
-            os.close(gate)      # waiters may queue behind the measurement now; host is held
-            gate = None
+        gate = _lock(d / "gate", fcntl.LOCK_EX, warn)
+        host = _lock(d / "host", fcntl.LOCK_EX, warn)
     else:
-        gate = _lock(d / "gate", fcntl.LOCK_SH, deadline)
-        host = _lock(d / "host", fcntl.LOCK_SH, deadline) if gate is not None else None
-        if gate is not None:
-            os.close(gate)
-            gate = None
-    if host is None:
-        if gate is not None:
-            os.close(gate)
-        print(f"mlock: the host was not free for a {a.mode} within {a.wait_s:.0f} s; the command did not run",
-              file=sys.stderr)
-        return 75
+        gate = _lock(d / "gate", fcntl.LOCK_SH, warn)
+        host = _lock(d / "host", fcntl.LOCK_SH, warn)
+    os.close(gate)      # a measurement holds host; waiters may queue behind it now
     try:
         return subprocess.call(cmd)
     finally:

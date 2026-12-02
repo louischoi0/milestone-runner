@@ -18,14 +18,15 @@ def test_exit_status_and_no_command(tmp_path):
     assert run("build", ["sh", "-c", "exit 3"], tmp_path).wait() == 3
 
 
-def test_measure_excludes_build_and_times_out(tmp_path):
+def test_measure_excludes_build_and_a_long_wait_warns_and_goes_on(tmp_path):
     m = run("measure", ["sleep", "2"], tmp_path)
     time.sleep(0.5)
     marker = tmp_path / "ran"
-    b = run("build", ["touch", str(marker)], tmp_path, wait="0.5")
-    assert b.wait() == 75 and not marker.exists()
-    assert m.wait() == 0
-    assert run("build", ["touch", str(marker)], tmp_path).wait() == 0 and marker.exists()
+    b = run("build", ["touch", str(marker)], tmp_path, wait="0.5", stderr=subprocess.PIPE)
+    time.sleep(1.2)
+    assert b.poll() is None and not marker.exists()      # still waiting after wait-s, not failed
+    assert b.wait() == 0 and marker.exists() and m.wait() == 0
+    assert b"warning: still waiting" in b.stderr.read()
 
 
 def test_builds_share(tmp_path):

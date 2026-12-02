@@ -478,7 +478,7 @@ with a measurement lock (stage 2):
   takes it shared (builds and tests together, never during a measurement).
   A kernel `flock` on `~/bench-runs/orchestration/mlock/`; a second file
   orders the waiters, so a measurement is not starved by builds that keep
-  arriving. Exit 75 = not obtained in `--wait-s` (1800); the command did not run.
+  arriving. Waiting never fails (operator): every `--wait-s` (1800) without the lock, a warning goes to stderr and the wait goes on.
 - Every session's prompt states it (`RUNNER_MEASURE_LOCK`), with the waiting
   time outside the time budget (CLA's proposal; the operator set the budget).
 - Advisory: a command not run through `mlock` takes no part, and a session
