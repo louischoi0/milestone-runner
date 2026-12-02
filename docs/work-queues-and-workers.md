@@ -479,8 +479,8 @@ with a measurement lock (stage 2):
   A kernel `flock` on `~/bench-runs/orchestration/mlock/`; a second file
   orders the waiters, so a measurement is not starved by builds that keep
   arriving. Waiting never fails (operator): every `--wait-s` (1800) without the lock, a warning goes to stderr and the wait goes on.
-- Every session's prompt states it (`RUNNER_MEASURE_LOCK`), with the waiting
-  time outside the time budget (CLA's proposal; the operator set the budget).
+- Every session's prompt states it (`RUNNER_MEASURE_LOCK`), with 10% of the waiting
+  time counted against the time budget (operator, 2026-12-02).
 - Advisory: a command not run through `mlock` takes no part, and a session
   that ignores the prompt can still disturb a measurement. The policy does not
   enforce it.

@@ -51,4 +51,4 @@ def test_measure_waits_for_build_and_is_not_starved(tmp_path):
 def test_prompt_states_the_lock():
     assert "mlock measure" not in budget_text(Limits())
     txt = budget_text(Limits(measure_lock="/x/bin/mlock"))
-    assert "/x/bin/mlock measure -- " in txt and "/x/bin/mlock build -- " in txt and "minutes per stage" in txt
+    assert "/x/bin/mlock measure -- " in txt and "/x/bin/mlock build -- " in txt and "minutes per stage" in txt and "only 10%" in txt

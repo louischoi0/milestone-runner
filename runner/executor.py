@@ -270,7 +270,7 @@ MEASURE_LOCK_TXT = (
     "test run as `{lock} build -- <command>`: a measurement then waits until no other session builds, tests "
     "or measures, and holds the others off while it runs. A command that waits more than 30 "
     "minutes prints a warning and keeps waiting; never measure without the lock, and say in the results file "
-    "that you waited. The time spent waiting for the lock is outside the time budget.")
+    "that you waited. Of the time spent waiting for the lock, only 10% counts against the time budget.")
 
 
 def budget_text(limits: Optional["Limits"]) -> str:
