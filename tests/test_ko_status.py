@@ -50,4 +50,12 @@ def test_a_note_tag_wins_over_the_keywords():
     assert classify({"kind": "note", "note": "[verified] DY-R6 bar held: p99 8 ms"}) == ("검증됨", "DY-R6 bar held: p99 8 ms")
     assert classify({"kind": "note", "note": "[refuted] measured p99 41 ms, bar 10"})[0] == "가설 반박됨"   # not 측정
     assert classify({"kind": "stage-stopped", "stage": "X-S1", "note": "[discarded] approach dropped"}) == ("폐기", "X-S1 approach dropped")
-    assert classify({"kind": "note", "note": "[검증됨] x"})[0] == "메모"             # a translated tag is not read
+    assert classify({"kind": "note", "note": "[tested] x"})[0] == "메모"             # a translated tag is not read
+
+
+def test_every_run_is_told_the_tags():
+    from runner.executor import build_prompt
+    from runner.web.ko_status import TAGS
+    for sid in ("ALL", "X-S1"):
+        p = build_prompt("X", sid, "instructions/x.md", "/w", "wf-x", "")
+        assert all(f"[{t}]" in p for t in TAGS)

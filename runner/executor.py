@@ -290,6 +290,11 @@ def span_words(seconds: float) -> str:
     return " ".join(x for x in (f"{h} h" if h else "", f"{m} min" if m else "") if x)
 
 
+NOTE_TAGS_TXT = ("Start every progress note you write (`msync <id> note`, a Stage log line) with exactly one tag, always in "
+                 "English and lower case: [implemented] [improved] [measured] [error] [hypothesis] [verified] [refuted] "
+                 "[discarded]; the milestone page sorts the history by it (docs/rules/rule-workflow-mode.md, Note tags).")
+
+
 def build_prompt(mid: str, sid: str, order_path: str, worktree: str, branch: str, note: str,
                  auto_gate: bool = False, run_id: int = 0, limits: Optional["Limits"] = None) -> str:
     """The fixed, short prompt of §3.5. The work order and CLAUDE.md carry
@@ -330,6 +335,7 @@ def build_prompt(mid: str, sid: str, order_path: str, worktree: str, branch: str
     lines.append("When you need the operator, write the question as plain text and end the turn; the answer "
                  "arrives as the next prompt. Begin each stage with a line `STAGE <id> started` and end it with "
                  f"`STAGE <id> landed` or `STAGE <id> stopped: <reason>`. End the run with the line {end}.")
+    lines.append(NOTE_TAGS_TXT)
     if note.strip():
         lines.append("Operator note: " + note.strip())
     return "\n".join(lines)
