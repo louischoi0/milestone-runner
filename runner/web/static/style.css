@@ -408,3 +408,10 @@ ul.list.compact li, ol.list.compact li { font-size: 0.9rem; line-height: 1.5; pa
 .left-more { margin-top: var(--s2); }
 .left-body.loading { opacity: .55; }
 .left-pager { display: flex; align-items: center; gap: var(--s2); margin-top: var(--s2); }
+
+/* Board: queue card folded to one line */
+.sched-line { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2) var(--s4); font-size: 0.9rem; }
+.sched-line .sl-part { display: inline-flex; flex-wrap: wrap; align-items: center; gap: var(--s2); }
+.sched-line .sched-toggle { margin-left: auto; }
+.sched-fold { margin-top: var(--s3); }
+.sched-fold[hidden] { display: none; }

@@ -1,5 +1,18 @@
 // Board: resume a paused queue; "Queue again" for a job that came out of a queue.
 (function () {
+  // Queue cards: folded to one line; "Show more" unfolds the rest below. The page reloads
+  // on a new snapshot, so which cards are open is kept for the tab (sessionStorage).
+  var KEY = 'board-open-queues', open = {};
+  try { open = JSON.parse(sessionStorage.getItem(KEY) || '{}'); } catch (e) {}
+  document.querySelectorAll('.sched-toggle').forEach(function (b) {
+    var q = b.dataset.queue, fold = document.getElementById(b.getAttribute('aria-controls'));
+    var set = function (on) {
+      fold.hidden = !on; b.setAttribute('aria-expanded', on ? 'true' : 'false'); b.textContent = on ? 'Show less' : 'Show more';
+      open[q] = on; try { sessionStorage.setItem(KEY, JSON.stringify(open)); } catch (e) {}
+    };
+    if (open[q]) set(true);
+    b.onclick = function () { set(fold.hidden); };
+  });
   // Two clicks, no dialog box: a browser that suppresses dialogs makes
   // window.confirm return false silently, and the button would do nothing.
   // One banner per paused queue; resuming one queue leaves the others as they are.

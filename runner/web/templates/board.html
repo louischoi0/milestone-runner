@@ -35,6 +35,16 @@
     {% if sched.last_tick %}<span class="muted small">checked {{ sched.last_tick.strftime('%H:%M:%S') }} UTC</span>{% endif %}
     <a class="more" href="/queue#queue-{{ sched.queue }}">Queue page →</a>
   </div>
+  {% if sched.last_error %}<p class="banner err">{{ sched.last_error }}</p>{% endif %}
+  <div class="sched-line" id="sched-line{{ sfx }}">
+    <span class="sl-part"><b>In progress</b>
+      {% if mine %}{% for a in mine %}<a class="mid" href="/m/{{ a.mkey }}">{{ a.mkey }}</a> <span class="pill run-{{ a.state }}">{{ a.state }}</span>{% if a.started_at %} <span class="muted small">since {{ a.started_at[11:16] if a.started_at is string else a.started_at.strftime('%H:%M') }} UTC</span>{% endif %}{{ ', ' if not loop.last }}{% endfor %}
+      {% else %}<span class="muted">none</span>{% endif %}</span>
+    <span class="sl-part"><b>Queued</b> <span class="count">{{ sched.queued|length }}</span>
+      {% if sched.queued %}{% for i in sched.queued[:6] %}<a class="mid" href="/m/{{ i.mkey }}">{{ i.mkey }}</a>{{ ' ' if not loop.last }}{% endfor %}{% if sched.queued|length > 6 %} <span class="muted">+{{ sched.queued|length - 6 }}</span>{% endif %}{% endif %}</span>
+    <button type="button" class="small sched-toggle" data-queue="{{ sched.queue }}" aria-expanded="false" aria-controls="sched-fold{{ sfx }}">Show more</button>
+  </div>
+  <div class="sched-fold" id="sched-fold{{ sfx }}" hidden>
   {% if sched.paused %}
   {% set p = sched.pause %}{% set head = sched.queued[0] if sched.queued else None %}
   <div class="pause-banner" id="pause-banner{{ sfx }}" data-queue="{{ sched.queue }}" data-queued="{{ sched.queued|length }}"
@@ -58,7 +68,6 @@
     <p class="pause-msg small sched-msg" id="sched-msg{{ sfx }}" role="status" hidden></p>
   </div>
   {% endif %}
-  {% if sched.last_error %}<p class="banner err">{{ sched.last_error }}</p>{% endif %}
   {% if sched.waiting_on %}<p class="muted">{{ sched.waiting_on }}</p>{% endif %}
   <div class="split">
     <div>
@@ -99,6 +108,7 @@
       </ol>
       {% else %}<p class="muted">Nothing queued.</p>{% endif %}
     </div>
+  </div>
   </div>
 </section>
 {% endfor %}

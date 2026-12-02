@@ -130,7 +130,7 @@ def test_board_tags_queued_and_running_milestones():
     assert "session open" in card("WW") and "queued #" not in card("WW")
     panel = html.split('id="scheduler"')[1].split("</section>")[0]
     assert "online" in panel and "In progress" in panel
-    prog = panel.split("In progress")[1].split("Queue")[0]
+    prog = panel.split("<h3>In progress")[1].split("Queue")[0]
     assert "WW" in prog and "go ahead" in prog and "ZZ" in prog and "scheduler" in prog
     assert "claude-fable-5-2" in prog and "opus" in prog          # the model of each session in progress
     q = panel.split("<h3>Queue")[1]
@@ -467,3 +467,32 @@ def test_out_of_the_queue_shows_two_then_pages_of_five_in_place():
     assert [f'data-id="{i}"' in p2 for i in (2, 1, 3)] == [True, True, False] and "Next ›</button>" in p2
     assert 'data-page="2"' in c.get("/queue/left/done?page=99").text          # clamped
     assert c.get("/queue/left/nope").status_code == 404
+
+
+def test_queue_card_is_folded_to_one_line_with_show_more():
+    import dataclasses
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    from runner import config as config_mod
+    from runner.web.app import create_app
+
+    class Sched:
+        def status(self):
+            return {"state": "running", "paused": False, "online": True, "last_tick": None,
+                    "current": {"mkey": "GB", "run_id": 9}, "history": [], "waiting_on": None, "last_error": None,
+                    "queued": [{"mkey": m, "scope": "ALL", "auto_gate": False} for m in ("DY", "FY")]}
+
+    run = SimpleNamespace(id=9, mkey="GB", sid="ALL", state="running", auto_gate=True, model="fable",
+                          model_used=None, queue=0, started_at=datetime(2026, 12, 2, 1, 16, tzinfo=timezone.utc))
+
+    class Ex:
+        def active_runs(self):
+            return [run]
+
+    cfg = dataclasses.replace(config_mod.load(), api_key=None, web_host="127.0.0.1")
+    html = TestClient(create_app(cfg, FakeStore(), None, start_sync=False, executor=Ex(), scheduler=Sched())).get("/").text
+    card = html.split('id="scheduler"')[1].split("</section>")[0]
+    line = card.split('id="sched-line"')[1].split('id="sched-fold"')[0]
+    assert "GB" in line and "running" in line and "since 01:16 UTC" in line
+    assert "DY" in line and "FY" in line and "Show more" in line and 'aria-expanded="false"' in line
+    assert 'id="sched-fold" hidden' in card and "In progress <span" in card.split('id="sched-fold"')[1]
