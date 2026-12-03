@@ -17,6 +17,11 @@ Waits for the run the watched queue runs now to be replaced (its handoff starts 
 deploys only when every queue has either no run or a run first seen at most FRESH_S ago (a session that has
 just started loses little to the restart and resumes); a run older than that is waited for to be replaced too.
 Healthy: main answers and this host's queues (LOCAL) are online. Gives up after 8 h.
+
+A queue of another host whose worker is not online on the new commit a minute after the deploy is paused,
+when it holds work: only a worker's poll is refused for other code, so its flow could still take the queue's
+next item with the old code. Its running session is not touched. The watcher then waits (FOLLOW_S) for that
+worker to come online on the new commit and resumes the queues it paused itself; after that, resume by hand.
 Log: ~/bench-runs/orchestration/deploy-at-handoff.log (KST).
 """
 import json
@@ -36,6 +41,7 @@ LOCAL = (0, 1)                  # the queues whose workers run on this host
 GIVE_UP_S = 8 * 3600
 FRESH_S = 300
 SETTLE_S = 90
+FOLLOW_S = 6 * 3600             # how long a paused queue of another host is waited for
 KST = timezone(timedelta(hours=9))
 UNITS = ("milestone-runner.service", "milestone-runner-worker@0.service", "milestone-runner-worker@1.service")
 
@@ -55,8 +61,9 @@ def key():
     return ""
 
 
-def api(path):
-    req = urllib.request.Request(BASE + path, headers={"X-API-Key": key()})
+def api(path, body=None):
+    req = urllib.request.Request(BASE + path, headers={"X-API-Key": key(), "Content-Type": "application/json"},
+                                 data=None if body is None else json.dumps(body).encode())
     with urllib.request.urlopen(req, timeout=15) as r:
         return json.load(r)
 
@@ -108,6 +115,40 @@ def others():
                          for n, q in sorted(queues().items()) if n not in LOCAL) or "no other queue"
     except Exception as e:
         return f"main not reachable ({e})"
+
+
+def hold_others():
+    """Pauses each queue of another host that is not online on the new commit and holds work; then waits
+    for it and resumes what this paused."""
+    time.sleep(60)
+    try:
+        qs = queues()
+    except Exception as e:
+        log(f"other hosts' queues not read ({e}): pause them by hand until their workers run this commit")
+        return
+    held = []
+    for n, q in sorted(qs.items()):
+        if n in LOCAL or q["online"] or q["paused"] or not (q.get("current") or q.get("queued")):
+            continue
+        api("/api/scheduler", {"paused": True, "queue": n})
+        held.append(n)
+        log(f"queue {n} paused: its worker is not online on this commit ({q.get('last_error') or 'no poll yet'}); "
+            "its running session goes on, its next item waits")
+    end = time.time() + FOLLOW_S
+    while held and time.time() < end:
+        time.sleep(20)
+        try:
+            qs = queues()
+        except Exception:
+            continue
+        for n in list(held):
+            if qs[n]["online"]:
+                if qs[n]["paused"]:
+                    api("/api/scheduler", {"paused": False, "queue": n})
+                held.remove(n)
+                log(f"queue {n}: its worker is online on this commit; resumed")
+    for n in held:
+        log(f"queue {n} is still paused: resume it by hand once its worker runs this commit")
 
 
 def arg(name, default=None):
@@ -180,6 +221,7 @@ def main():
         log("rolled back" + ("" if healthy(120) else " (NOT healthy: look at it)"))
         return 1
     log(f"done: main at {sha[:9]}; the workers of other hosts must run {sha[:9]} too")
+    hold_others()
     return 0
 
 
