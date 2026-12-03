@@ -460,13 +460,35 @@ summary, label[for], label:has(> input[type="checkbox"]), label:has(> input[type
 
 /* Header: publish dev to main */
 #publish-btn { margin-left: var(--s1); }
-.publish-dlg { max-width: min(560px, 92vw); border: 1px solid var(--line, #d0d4da); border-radius: 8px; padding: var(--s3); }
+.publish-dlg { width: min(780px, 94vw); max-width: 94vw; max-height: 90vh; overflow: auto; border: 1px solid var(--line, #d0d4da); border-radius: 8px; padding: var(--s3); }
 .publish-dlg::backdrop { background: rgba(0, 0, 0, 0.35); }
 .publish-dlg h2 { margin: 0 0 var(--s2); font-size: 1.05rem; }
 .publish-body p { margin: 0 0 var(--s1); overflow-wrap: anywhere; }
 .publish-actions { display: flex; justify-content: flex-end; gap: var(--s2); margin-top: var(--s2); }
 .publish-actions button, .publish-actions button:hover { cursor: pointer; }
 .publish-actions button:disabled { cursor: not-allowed; opacity: 0.5; }
+.publish-actions #publish-count { margin-right: auto; align-self: center; }
+.publish-pick { max-height: 46vh; overflow: auto; margin: var(--s2) 0; padding: 0 var(--s2); border: 1px solid var(--line); border-radius: var(--r1); }
+.pick-group { padding: var(--s2) 0; border-bottom: 1px solid var(--line); }
+.pick-group:last-child { border-bottom: 0; }
+.pick-group h3, .pick-group summary { margin: 0; font-size: 0.92rem; font-weight: 600; }
+.pick-group summary { cursor: pointer; }
+.pick-group > p { margin: 2px 0 var(--s1); }
+.pick-row { display: flex; align-items: flex-start; gap: var(--s2); padding: var(--s1) var(--s1); border-radius: var(--r1); cursor: pointer; }
+.pick-row:hover { background: var(--sunken); }
+.pick-row input { margin-top: 3px; flex: none; }
+.pick-row.implied { cursor: default; }
+.pick-text { display: flex; flex-direction: column; min-width: 0; gap: 2px; }
+.pick-main { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.pick-branch { font-family: var(--mono); font-size: 0.9em; }
+.pick-sub { overflow-wrap: anywhere; }
+.pick-why { color: var(--accent); }
+.publish-hooks { margin: var(--s2) 0; padding: var(--s2) var(--s3); border: 1px solid var(--line); border-radius: var(--r1); }
+.publish-hooks legend { padding: 0 var(--s1); font-size: 0.88rem; font-weight: 600; }
+.hook-row { display: flex; align-items: center; gap: var(--s2); margin-bottom: var(--s1); }
+.hook-row span { flex: none; width: 6.5em; font-size: 0.88rem; }
+.hook-row input { flex: 1; min-width: 0; }
+.publish-hooks p { margin: var(--s1) 0 0; }
 .publish-log { max-height: 40vh; overflow: auto; margin: var(--s2) 0 0; padding: var(--s2); background: var(--sunken); font-size: 0.78rem; white-space: pre-wrap; overflow-wrap: anywhere; }
 
 /* Milestone history: a short category and line per event */
@@ -489,3 +511,10 @@ summary, label[for], label:has(> input[type="checkbox"]), label:has(> input[type
 /* Board: a queue whose worker is not connected is one line of text, no box */
 .banner.worker-offline { background: none; border: 0; box-shadow: none; padding: 0; margin: 0; border-radius: 0; }
 .banner.worker-offline b, .banner.worker-offline span { margin: 0; padding: 0; }
+
+/* Milestone page: the operator sets the work status */
+.ms-status { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2); margin-top: var(--s3); padding-top: var(--s3); border-top: 1px solid var(--line); }
+.ms-status label { font-size: 0.88rem; font-weight: 600; }
+.ms-status input[type="text"] { flex: 1; min-width: 12em; }
+.ms-status .hint { flex-basis: 100%; margin: 0; }
+.ms-status .hint:empty { display: none; }

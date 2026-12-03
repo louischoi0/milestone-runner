@@ -189,6 +189,22 @@ class Scheduler:
             await asyncio.to_thread(self.store.queue_update, qid, state="removed", ended_at=now(),
                                     outcome="removed by the operator")
 
+    async def take_out(self, qid: int, state: str, outcome: str) -> Optional[dict]:
+        """Ends an item for a status the operator set on its milestone (the milestone page): a queued one or
+        the running one, as `done` (the operator closed the milestone) or `removed`. Unlike a run that stopped
+        or failed, this does not pause the queue: it is the operator's act, and the next item starts. The
+        caller stops the running item's run. Returns the item as it was; None when it had already ended."""
+        if state not in ("done", "removed"):
+            raise ValueError("an item is taken out done or removed")
+        async with self._lock:
+            item = self._mine(await asyncio.to_thread(self.store.queue_item, qid))
+            if item["state"] not in ("queued", "running"):
+                return None
+            await asyncio.to_thread(self.store.queue_update, qid, state=state, ended_at=now(), outcome=outcome)
+        log.info("queue %s item %s (%s) %s: %s", self.queue, qid, item.get("mkey"), state, outcome)
+        self.wake()
+        return item
+
     async def requeue(self, qid: int) -> None:
         """Puts a failed, stopped or removed item back at the head of its
         own queue (its last session and its worktree are on that queue's
@@ -387,6 +403,9 @@ class QueueSet:
 
     async def remove(self, qid: int) -> None:
         await (await self._of(qid)).remove(qid)
+
+    async def take_out(self, qid: int, state: str, outcome: str) -> Optional[dict]:
+        return await (await self._of(qid)).take_out(qid, state, outcome)
 
     async def requeue(self, qid: int) -> None:
         try:

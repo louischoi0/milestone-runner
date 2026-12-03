@@ -75,6 +75,11 @@ def kst(value, fmt: str = "%m-%d %H:%M"):
     return value.astimezone(KST).strftime(fmt)
 
 
+# A status that says the milestone is not to be worked on now: set on the milestone page, it stops the
+# milestone's run and takes it out of the queues (api_milestone_status).
+LEAVES_QUEUE = ("paused",) + tuple(x for x in STATUSES if x not in NOT_CLOSED)
+
+
 def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start_sync: bool = True,
                executor: Optional[Executor] = None, scheduler: Optional[Scheduler] = None,
                publisher: Optional[Publisher] = None, summarizer: Optional[WorkSummarizer] = None) -> FastAPI:
@@ -531,6 +536,7 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
             "runs": runs, "active": active, "next_stage": nxt, "can_run": executor is not None,
             "state": state, "overview": order_overview(snap["commit"], m["order_path"]),
             "queued": queued, "can_queue": scheduler is not None, "queues": queue_choices(),
+            "statuses": STATUSES, "leaves_queue": LEAVES_QUEUE,
             "api_billing": bool(executor and executor.apikey and executor.apikey.status()["available"]),
         })
 
@@ -1244,6 +1250,48 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
         return {"commit": snap["commit"], "milestone": m, "stages": store.stages(snap["id"], key),
                 "items": store.items(snap["id"], key)}
 
+    @app.post("/api/milestones/{key}/status")
+    async def api_milestone_status(key: str, body: dict = Body(...)):
+        """The milestone page's status control: the operator sets the work status, and the queues follow it.
+        A status that says the milestone is not to be worked on now (LEAVES_QUEUE: paused, and every closed
+        one) stops its active run and takes its items out of the queues - removed when paused or abandoned,
+        done when closed - without pausing a queue; open, written and branch-only leave the queues as they are.
+        Not under /api/ms/: a session's msync token must not reach it."""
+        status, note = str(body.get("status") or ""), " ".join(str(body.get("note") or "").split())[:400]
+        if status not in STATUSES:
+            raise HTTPException(400, f"status must be one of {', '.join(STATUSES)}")
+        m = await asyncio.to_thread(lambda: store.milestone(snapshot()["id"], key))
+        if m is None:
+            raise HTTPException(404, f"no milestone {key}")
+        was = (await asyncio.to_thread(ms.view, key))["status"] or m["eff_status"]
+        effects: list[str] = []
+        run = None
+        if status in LEAVES_QUEUE:
+            items = [i for i in await asyncio.to_thread(store.queue_items, ("queued", "running"))
+                     if i["mkey"] == key] if scheduler is not None else []
+            run = executor.active_for(key) if executor else None
+            if run is None and any(i["state"] == "running" for i in items):
+                raise HTTPException(409, f"{key} is being started by its queue right now; try again in a few seconds")
+            if run is not None:
+                await command(executor.stop(run))       # its worker offline: 409, and nothing is changed
+                effects.append(f"run {run.id} stopped (its session is kept)")
+            how = "removed" if status in ("paused", "abandoned") else "done"
+            for i in items:
+                took = await scheduler.take_out(i["id"], how, f"status set to {status} by the operator"
+                                                + (f"; run {run.id} stopped" if run is not None and i["state"] == "running" else ""))
+                if took is not None:
+                    effects.append(f"queue {i.get('queue', 0)}: the {took['state']} item ({i['scope']}) taken out as {how}")
+        if status == was and not effects:
+            return {"status": was, "changed": False, "effects": []}
+        try:
+            v = await asyncio.to_thread(
+                ms.apply, key, "closed" if status not in NOT_CLOSED else "status", source="operator", status=status,
+                run_id=run.id if run is not None else None, note=note or (f"set on the milestone page (was {was})"))
+        except EventError as e:
+            raise HTTPException(400, str(e))
+        log.info("milestone %s: status %s -> %s by the operator; %s", key, was, status, "; ".join(effects) or "no queue change")
+        return {"status": v["status"], "was": was, "changed": True, "effects": effects}
+
     @app.post("/api/sync")
     def api_sync(force: bool = False):
         if syncer is None:
@@ -1269,13 +1317,37 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
 
     @app.get("/api/publish/preview")
     async def api_publish_preview():
-        """Header icon dialog: what publishing dev to main would do (reads origin; changes nothing)."""
-        return await asyncio.to_thread(publisher.preview)
+        """Header icon dialog: what origin holds that main lacks, as rows to tick (reads origin; changes nothing)."""
+        v = await asyncio.to_thread(publisher.preview)
+        keys = {c.get("mkey") for c in v.get("candidates") or [] if c.get("mkey")}
+        if keys:
+            def about() -> dict:
+                try:
+                    rows = {m["key"]: m for m in store.milestones(store.latest()["id"]) if m["key"] in keys}
+                    states = ms_states_safe()
+                except Exception:
+                    return {}
+                return {k: {"title": m["title"], "status": (states.get(k) or {}).get("status") or m.get("eff_status")}
+                        for k, m in rows.items()}
+            known = await asyncio.to_thread(about)
+            for c in v["candidates"]:
+                c["milestone"] = known.get(c.get("mkey"))
+        return v
 
     @app.post("/api/publish")
-    async def api_publish():
-        """Confirm: a Claude session merges dev into main under the repository's rule and pushes."""
-        if not await publisher.start():
+    async def api_publish(body: dict = Body(default={})):
+        """Confirm: a Claude session merges what was ticked into main and pushes it, with the tag when one is named.
+        Body: {"picks": [{"id", "sha"}], "tag": "", "message": ""}; no picks means dev."""
+        picks = body.get("picks")
+        if picks is not None and (not isinstance(picks, list) or not picks or not all(isinstance(p, dict) for p in picks)):
+            raise HTTPException(400, "picks must be a list of {id, sha}, at least one")
+        try:
+            started = await publisher.start(picks, str(body.get("tag") or ""), str(body.get("message") or ""))
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        except RuntimeError as e:
+            raise HTTPException(502, f"origin을 확인하지 못했습니다: {e}")
+        if not started:
             raise HTTPException(409, "a publish is already running")
         return {"ok": True}
 

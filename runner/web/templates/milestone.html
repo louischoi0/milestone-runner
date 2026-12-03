@@ -72,6 +72,19 @@
   {% else %}
   <p class="muted">No status recorded yet; it is seeded from the md at the next sync.</p>
   {% endif %}
+  {% set cur_status = state.status or m.eff_status %}
+  <form id="ms-status" class="ms-status" data-key="{{ m.key }}" data-current="{{ cur_status }}"
+        data-leaves="{{ leaves_queue|join(',') }}" data-run="{{ active.id if active else '' }}"
+        data-queued="{{ queued|selectattr('state', 'equalto', 'queued')|list|length }}"
+        data-running="{{ queued|selectattr('state', 'equalto', 'running')|list|length }}">
+    <label for="ms-status-to">Change status</label>
+    <select id="ms-status-to" name="status">
+      {% for s in statuses %}<option value="{{ s }}" {{ 'selected' if s == cur_status }}>{{ s }}</option>{% endfor %}
+    </select>
+    <input type="text" id="ms-status-note" name="note" maxlength="400" placeholder="Why (kept in the history)" autocomplete="off">
+    <button type="submit" disabled>Set</button>
+    <p id="ms-status-effect" class="hint" role="status" aria-live="polite"></p>
+  </form>
 </section>
 
 <section class="panel" id="stages">
@@ -257,3 +270,4 @@
 </aside>
 </div>
 {% endblock %}
+{% block scripts %}<script src="/static/msstatus.js" defer></script>{% endblock %}
