@@ -338,7 +338,7 @@ def test_milestone_page_shows_the_overview_above_work_status():
     assert ("a" * 40, "v/workorder-zz.md") in shown
 
 
-def test_milestone_page_offers_edit_and_dequeue_for_a_queued_item_not_go_ahead():
+def test_milestone_page_offers_edit_and_dequeue_for_a_queued_item_and_into_queue_otherwise():
     from types import SimpleNamespace
 
     qitem = {"id": 5, "mkey": "ZZ", "mid": "ZZ", "scope": "ALL", "auto_gate": True, "model": "", "billing": "subscription",
@@ -377,13 +377,16 @@ def test_milestone_page_offers_edit_and_dequeue_for_a_queued_item_not_go_ahead()
     items.append(qitem)
     html = c.get("/m/ZZ").text
     assert 'data-act="remove"' in html and "Save changes" in html and "/static/mqueue.js" in html
-    assert "Go ahead</button>" not in html and "Into queue</button>" not in html
+    assert "Into queue</button>" not in html
     assert "keep &lt;b&gt;this&lt;/b&gt;" in html
     items[0] = dict(qitem, state="running")                    # a running item is not editable here
     html = c.get("/m/ZZ").text
-    assert 'data-act="remove"' not in html and "Go ahead</button>" in html
+    assert 'data-act="remove"' not in html and "Into queue</button>" in html
     items.clear()
-    assert "Go ahead</button>" in c.get("/m/ZZ").text
+    html = c.get("/m/ZZ").text
+    # the page starts work through a queue only (operator, 2026-12-03): no button starts a run beside the queues
+    assert "Into queue</button>" in html and 'action="/m/ZZ/queue"' in html
+    assert "Go ahead" not in html and "/m/ZZ/run" not in html
     assert "Dequeue" in c.get("/static/mqueue.js").text and "/api/queue/" in c.get("/static/mqueue.js").text
 
 

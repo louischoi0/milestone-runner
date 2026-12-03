@@ -193,12 +193,12 @@
       <button type="submit" class="primary">Save changes</button>
       <button type="button" data-act="remove" class="danger">Dequeue</button>
     </div>
-    <p class="hint">Takes effect when the item starts. Scope is fixed: dequeue it and queue it again to change it. After a dequeue, <b>Go ahead</b> and <b>Into queue</b> are available again.</p>
+    <p class="hint">Takes effect when the item starts. Scope is fixed: dequeue it and queue it again to change it. After a dequeue, <b>Into queue</b> is available again.</p>
   </form>
   <script src="/static/mqueue.js" defer></script>
   <script src="/static/worksum.js" defer></script>
   {% else %}
-  <form method="post" action="/m/{{ m.key }}/run" class="go-form">
+  <form method="post" action="/m/{{ m.key }}/queue" class="go-form">
     <label>Scope
       <select name="sid" required>
         <option value="ALL" selected>Whole milestone — {{ stages|rejectattr('landed')|list|length }} of {{ stages|length }} stages left</option>
@@ -228,11 +228,10 @@
     <label class="check" title="On: at an operator decision the session adopts CLA's proposal, records it, and runs to the end, including the merge into dev and the push of dev. Off: it stops and waits for you. Either way: no push to main, no force push, failed gates are fixed, host-level commands wait for you.">
       <input type="checkbox" name="auto_gate" value="on" checked> Auto gate <span class="muted small">— adopt CLA's proposals, run to the end</span></label>
     <div class="buttons">
-      <button type="submit" class="primary" {{ 'disabled' if active }}>Go ahead</button>
-      {% if can_queue %}<button type="submit" formaction="/m/{{ m.key }}/queue">Into queue</button>{% endif %}
+      {% if can_queue %}<button type="submit" class="primary">Into queue</button>{% endif %}
     </div>
     <p class="hint">Works in <code>worktrees/wf-{{ m.mid|lower }}</code> on <code>wf-{{ m.mid|lower }}</code>, cut from origin/dev.
-      <b>Go ahead</b> starts now on the chosen queue's server; <b>Into queue</b> waits its turn in that queue.
+      <b>Into queue</b> waits its turn in the chosen queue: a queue runs one item at a time, in order.
       Queue 0 is the main server's.</p>
   </form>
   {% endif %}

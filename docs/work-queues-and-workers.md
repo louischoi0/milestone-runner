@@ -279,7 +279,7 @@ Request `{"m": method, "a": {args}}`. The queue is the token's.
 |---|---|
 | milestone page, form | **Queue** dropdown: `Queue 0 — <label>` selected, `Queue 1 — <label>`; an offline worker is marked `(worker offline)` and stays selectable |
 | **Into queue** | `POST /m/{key}/queue`, form field `queue` (missing = 0; outside the range = 400); the job joins that queue; a job already in a queue = 409 |
-| **Go ahead** | `POST /m/{key}/run`, same field; starts now on that queue's worker; worker offline = 409 |
+| **Go ahead** | `POST /m/{key}/run`, same field; starts now on that queue's worker; worker offline = 409. The milestone page has no button for it since 2026-12-03 (operator): a run started beside a queue does not hold that queue back, so two sessions ran on one host; the page starts work with **Into queue** only |
 | **Resume** (run page) | on the worker that ran the run, whatever the form says |
 | **Queue again** | back to the head of the item's own queue |
 | board | a panel per queue: worker online/offline, state, pause banner with its own resume button, the sessions of that queue's worker, its queued items |
