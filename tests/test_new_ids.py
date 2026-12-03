@@ -117,3 +117,41 @@ def test_publish_reads_the_milestone_of_a_work_branch():
     assert _WF_BRANCH.match("wf-gd").group(1) == "gd"
     assert _WF_BRANCH.match("wf-gd-s4").group(1) == "gd"
     assert _WF_BRANCH.match("wf-") is None
+
+
+def test_a_stage_named_by_its_own_part_alone_is_this_milestones_stage():
+    """Run 1796310939264 (2026-12-04) ended its stage with `STAGE S2 landed`: unread, so no session followed."""
+    from runner.executor import ALL_STAGES, Executor, Run, build_prompt
+
+    def run(sid=ALL_STAGES, mid="WAL-AB-002"):
+        return Run(id=1, mkey=mid, mid=mid, sid=sid, order_path="x", branch="b", worktree="/w", prompt="",
+                   started_at=datetime.now(timezone.utc))
+    e = Executor.__new__(Executor)
+    r = run()
+    said = "No change. S2 has landed (`7c5b194c4`), and S3 opens in the runner's next session.\n\nSTAGE S2 landed"
+    assert e._markers(r, said) == [("stage-landed", {"stage": "WAL-AB-002-S2", "note": None})]
+    assert r.stage_done == "WAL-AB-002-S2" and r.finished_marker is None
+    r = run()
+    assert e._markers(r, "**STAGE S3 started**") == [("stage-started", {"stage": "WAL-AB-002-S3", "note": None})]
+    assert e._markers(r, "STAGE S3 stopped: suite red") == [("stage-stopped", {"stage": "WAL-AB-002-S3",
+                                                                               "note": "suite red"})]
+    assert r.stage_done is None
+    # in prose it is not the marker, and a milestone is never named that way
+    assert e._markers(r, "These messages keep coming back after `STAGE S0 landed`.") == []
+    assert e._markers(r, "Next I write STAGE S3 landed once the suite is green.") == []
+    assert e._markers(r, "MILESTONE S3 closed") == [] and r.stage_done is None and r.finished_marker is None
+    # a run of one stage ends by it; another stage's line does not end it
+    one = run("WAL-AB-002-S3")
+    e._markers(one, "STAGE S2 landed")
+    assert one.finished_marker is None
+    e._markers(one, "STAGE S3 landed")
+    assert one.finished_marker == "landed"
+    two = run("ZZ-S1", mid="ZZ")
+    e._markers(two, "STAGE S1 stopped: no rig")
+    assert two.finished_marker == "stopped: no rig"
+    # the whole id reads as before
+    r = run()
+    assert e._markers(r, "STAGE WAL-AB-002-S2 landed") == [("stage-landed", {"stage": "WAL-AB-002-S2", "note": None})]
+    assert r.stage_done == "WAL-AB-002-S2"
+    assert "`<id>` is the stage's whole id, `WAL-AB-002-S<n>`" in build_prompt(
+        "WAL-AB-002", ALL_STAGES, "x.md", "/w", "wf-wal-ab-002", "")

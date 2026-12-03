@@ -384,7 +384,8 @@ def build_prompt(mid: str, sid: str, order_path: str, worktree: str, branch: str
            if sid == ALL_STAGES else f"`STAGE {sid} landed`, or `STAGE {sid} stopped: <reason>`")
     lines.append("When you need the operator, write the question as plain text and end the turn; the answer "
                  "arrives as the next prompt. Begin each stage with a line `STAGE <id> started` and end it with "
-                 f"`STAGE <id> landed` or `STAGE <id> stopped: <reason>`. End the run with the line {end}.")
+                 f"`STAGE <id> landed` or `STAGE <id> stopped: <reason>`, each on a line of its own; `<id>` is the "
+                 f"stage's whole id, `{mid}-S<n>`. End the run with the line {end}.")
     lines.append(NOTE_TAGS_TXT)
     if note.strip():
         lines.append("Operator note: " + note.strip())
@@ -782,24 +783,35 @@ class Executor:
         run.stderr_tail.append(mask_secrets(line.rstrip())[:500])
         log.debug("claude[%s]: %s", run.id, line)
 
-    _END = re.compile(rf"\b(MILESTONE|STAGE)\s+({MID}(?:-S[0-9a-z]+(?:-[a-z0-9]+)?)?)\s+(started|closed|landed|stopped)(?::\s*(.*))?")
+    # A stage is named by its id (`WAL-AB-002-S2`) or, as an order with a long milestone id writes it, by
+    # its own part alone (`S2`): run 1796310939264 ended S2 with `STAGE S2 landed`, which was not read, so
+    # no session followed it and it sat until the wall-clock limit.
+    _SHORT = re.compile(r"S[0-9a-z]+(?:-[a-z0-9]+)?")
+    _END = re.compile(rf"\b(MILESTONE|STAGE)\s+({MID}(?:-{_SHORT.pattern})?|{_SHORT.pattern})"
+                      r"\s+(started|closed|landed|stopped)(?::\s*(.*))?")
 
     @staticmethod
-    def _own_line(text: str, ident: str) -> bool:
+    def _own_line(text: str, ident: str, what: str = "landed") -> bool:
         """`STAGE <id> landed` on a line of its own (markdown marks allowed), not quoted in prose."""
-        return re.search(r"(?m)^[\s`*_>#-]*STAGE\s+" + re.escape(ident) + r"\s+landed\b", text or "") is not None
+        return re.search(r"(?m)^[\s`*_>#-]*STAGE\s+" + re.escape(ident) + r"\s+" + what + r"\b", text or "") is not None
 
     def _markers(self, run: Run, text: str) -> list[tuple]:
         """Reads the end markers; returns the status events they make."""
         out = []
         for kind, ident, what, why in self._END.findall(text or ""):
+            written = ident
+            if self._SHORT.fullmatch(ident):
+                # the stage's own part alone: this milestone's stage, and only on a line of its own
+                if kind != "STAGE" or not self._own_line(text, ident, what):
+                    continue
+                ident = f"{run.mid}-{ident}"
             ev = {"started": "stage-started", "landed": "stage-landed", "stopped": "stage-stopped"}.get(what)
             if kind == "STAGE" and ident.startswith(run.mid + "-S") and ev:
                 out.append((ev, {"stage": ident, "note": why.strip()[:500] or None}))
             elif kind == "MILESTONE" and ident == run.mid and what == "closed":
                 out.append(("closed", {"status": "closed"}))
             if (run.sid == ALL_STAGES and kind == "STAGE" and what == "landed" and ident.startswith(run.mid + "-S")
-                    and self._own_line(text, ident)):
+                    and self._own_line(text, written)):
                 run.stage_done = ident
             if run.sid == ALL_STAGES and kind == "MILESTONE" and ident == run.mid and what in ("closed", "stopped"):
                 run.finished_marker = what if what != "stopped" else f"stopped: {why.strip()[:200]}"

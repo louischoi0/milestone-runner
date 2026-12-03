@@ -726,6 +726,29 @@ def test_a_stage_marker_quoted_in_prose_or_the_close_is_not_a_stage_handoff(worl
     asyncio.run(go())
 
 
+def test_a_stage_landed_under_its_short_name_is_handed_off_and_not_continued_by_auto_gate(world):
+    """Run 1796310939264: `STAGE S2 landed` was not read, auto gate continued the session 40 times, and it sat."""
+    async def work(s):
+        if len(Session.made) == 1:
+            await s.out.put(say("S1 has landed, and S2 opens in the runner's next session.\n\nSTAGE S1 landed"))
+            await s.out.put(result())
+        else:
+            await s.think(30)
+    Session.work = work
+
+    async def go():
+        ex = world(session_max_s=0, max_sessions=2)
+        handed = []
+        ex.on_handoff = lambda a, b: handed.append((a.id, b.id))
+        run = await start(ex, auto_gate=True)
+        await until(lambda: handed)
+        assert run.stage_done == "ZZ-S1" and run.auto_continues == 0
+        assert run.outcome == f"stage ZZ-S1 landed: handed off to run {run.successor}"
+        assert "stage ZZ-S1 has landed" in Session.made[0].queries[1][1]
+        await end(ex)
+    asyncio.run(go())
+
+
 def test_a_single_stage_run_ends_at_its_stage_and_is_not_handed_off(world):
     async def work(s):
         await s.out.put(say("STAGE ZZ-S2 landed"))
