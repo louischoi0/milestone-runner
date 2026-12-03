@@ -1160,6 +1160,17 @@ class Executor:
                         break
                     timeout = deadline - time.monotonic()
                     if timeout <= 0:
+                        if run.finished_marker is not None and not run.turn_open:
+                            # The work ended with its marker and the session only waits. A run a
+                            # queue's item owns is stopped by that queue's flow at the marker; one
+                            # started outside the queues (the run page's resume) has no flow, so
+                            # it is closed here. Nothing is running to interrupt, and "interrupted"
+                            # would read as work cut short (GE, run 1796219899182, 2026-12-03).
+                            await self._emit(run, "warning", what="wall",
+                                             text=f"wall-clock limit {self.limits.max_wall_s} s reached after the "
+                                                  f"work finished ({run.finished_marker}): the session is closed")
+                            rd.cancel()
+                            break
                         await client.interrupt()
                         await self._set(run, state="interrupted",
                                         outcome=f"wall-clock limit {self.limits.max_wall_s} s reached")

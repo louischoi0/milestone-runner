@@ -515,12 +515,16 @@ class QueueLoop:
             await self.backend.item_update(item["id"], **f)
             return
         marker = run.finished_marker
-        if run.state in ("idle", "interrupted") and marker is not None:
+        if run.state in ("idle", "interrupted", "stopped") and marker is not None:
             ok = not marker.startswith("stopped")
             # The item ends before its session is stopped: were the answer
             # lost in between, the next tick must not read a run this flow
             # stopped as one the operator stopped.
+            # A run already stopped with its marker (closed at the wall-clock limit, or the
+            # operator's stop after the marker) ended its work all the same: the marker decides.
             await self.backend.finish(item["id"], "done" if ok else "failed", f"run {run.id}: {marker}", not ok)
+            if run.state == "stopped":
+                return
             try:
                 await self.ex.stop(run)
             except Exception:

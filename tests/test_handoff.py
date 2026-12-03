@@ -491,6 +491,63 @@ def test_the_queues_item_goes_on_with_the_next_run(world):
     asyncio.run(go())
 
 
+def test_a_finished_session_is_closed_at_the_wall_clock_limit_not_interrupted(world):
+    """A run resumed from the run page has no queue's flow to stop it at its end marker. GE's
+    (run 1796219899182) stayed open after `closed` and was marked interrupted at the limit."""
+    async def work(s):
+        await s.out.put(say("MILESTONE ZZ closed"))
+        await s.out.put(result())
+    Session.work = work
+
+    async def go():
+        ex = world(max_wall_s=0.4)
+        run = await start(ex)
+        await until(lambda: run.finished_marker == "closed" and run.state == "idle")
+        await until(lambda: run.state == "stopped")
+        s = Session.made[0]
+        assert s.interrupts == [] and s.closed and not ex.active_runs()
+        assert run.outcome == "finished: closed" and run.ended_at is not None
+        assert [e["text"] for e in run.events if e["kind"] == "warning" and e.get("what") == "wall"]
+        # Were a queue's item on it (its flow did not tick in time), the marker still decides.
+        be = Backend({"id": 7, "mkey": "ZZ", "run_id": run.id})
+        await QueueLoop(be, ex).tick()
+        assert be.finished == [("done", f"run {run.id}: closed", False)]
+    asyncio.run(go())
+
+
+def test_work_not_finished_is_interrupted_at_the_wall_clock_limit_and_the_run_stays(world):
+    async def work(s):
+        await s.think(30)
+    Session.work = work
+
+    async def go():
+        ex = world(max_wall_s=0.3)
+        run = await start(ex)
+        await until(lambda: run.state == "interrupted")
+        assert len(Session.made[0].interrupts) == 1 and run.finished_marker is None
+        await asyncio.sleep(0.3)
+        assert ex.active_runs() == [run] and not Session.made[0].closed
+        await end(ex)
+    asyncio.run(go())
+
+
+def test_a_run_stopped_without_its_marker_still_stops_its_item(world):
+    async def work(s):
+        await s.think(30)
+    Session.work = work
+
+    async def go():
+        ex = world()
+        run = await start(ex)
+        await until(lambda: run.state == "running")
+        await end(ex)
+        be = Backend({"id": 7, "mkey": "ZZ", "run_id": run.id})
+        await QueueLoop(be, ex).tick()
+        assert be.finished[0][0] == "stopped" and "before its end marker" in be.finished[0][1]
+        assert be.finished[0][2] is True
+    asyncio.run(go())
+
+
 def test_a_next_session_that_cannot_start_fails_the_item_and_pauses_the_queue(world):
     async def work(s):
         await s.think(30)
