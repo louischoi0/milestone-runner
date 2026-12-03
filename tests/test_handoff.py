@@ -282,7 +282,7 @@ def test_a_session_waiting_for_its_background_measurement_is_not_closed_before_i
         assert not old.closed and run.rotate == "asked" and run.successor is None      # still waiting
         await until(lambda: run.successor is not None)
         assert old.interrupts == [] and old.closed
-        await until(lambda: Session.made[1].queries)
+        await until(lambda: len(Session.made) > 1 and Session.made[1].queries)
         first = Session.made[1].queries[0][1]
         assert "tps 4821 is recorded" in first and LONG in first and "HANDOFF WAITING" not in first
         await end(ex)
@@ -323,7 +323,7 @@ def test_a_handoff_without_its_closing_line_is_taken_and_no_text_is_not(world):
         ex = world(session_max_s=0.2)
         run = await start(ex)
         await until(lambda: run.successor is not None)
-        await until(lambda: Session.made[1].queries)
+        await until(lambda: len(Session.made) > 1 and Session.made[1].queries)     # the next session exists by then
         assert f"<handoff>\n{LONG}\n</handoff>" in Session.made[1].queries[0][1]      # after the settle pause
         await end(ex)
 
@@ -355,7 +355,7 @@ def test_a_session_between_turns_is_handed_off_when_its_next_turn_would_start(wo
         old = Session.made[0]
         assert not old.interrupts and "NOTICE from the milestone runner" in old.queries[1][1]
         assert all("Take option B." not in q for _, q in old.queries)       # it went to the next session
-        await until(lambda: Session.made[1].queries)
+        await until(lambda: len(Session.made) > 1 and Session.made[1].queries)
         first = Session.made[1].queries[0][1]
         assert "not yet acted on: Take option B." in first and "<handoff>" in first
         await end(ex)
@@ -376,7 +376,7 @@ def test_under_auto_gate_a_turn_that_ends_past_the_limit_is_not_continued_in_the
         old = Session.made[0]
         assert len(old.queries) == 2 and "NOTICE from the milestone runner" in old.queries[1][1]
         assert old.interrupts == [] and run.auto_continues == 0
-        await until(lambda: Session.made[1].queries)
+        await until(lambda: len(Session.made) > 1 and Session.made[1].queries)
         assert f"<handoff>\n{LONG}\n</handoff>" in Session.made[1].queries[0][1]      # not "Shall I go on?"
         await end(ex)
     asyncio.run(go())
@@ -682,7 +682,7 @@ def test_a_landed_stage_is_handed_off_to_a_new_session_for_the_next_stage(world)
         assert run.outcome == f"stage ZZ-S1 landed: handed off to run {run.successor}"
         succ = ex.runs[run.successor]
         assert succ.handoff_reason == "stage" and succ.generation == 0 and succ.sid == ALL_STAGES
-        await until(lambda: Session.made[1].queries)
+        await until(lambda: len(Session.made) > 1 and Session.made[1].queries)
         first = Session.made[1].queries[0][1]
         assert "this session does one step" in first and f"<handoff>\n{LONG}\n</handoff>" in first
         await until(lambda: succ.state == "running" and succ.stage_done is None)
