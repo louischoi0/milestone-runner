@@ -43,6 +43,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
 
+from .parser import MID
 from .policy import Decision, auto_gate_allows, describe, tool_decision
 from .store import Store, mask_secrets
 
@@ -781,7 +782,7 @@ class Executor:
         run.stderr_tail.append(mask_secrets(line.rstrip())[:500])
         log.debug("claude[%s]: %s", run.id, line)
 
-    _END = re.compile(r"\b(MILESTONE|STAGE)\s+([A-Z]{2}(?:-S[0-9a-z]+(?:-[a-z0-9]+)?)?)\s+(started|closed|landed|stopped)(?::\s*(.*))?")
+    _END = re.compile(rf"\b(MILESTONE|STAGE)\s+({MID}(?:-S[0-9a-z]+(?:-[a-z0-9]+)?)?)\s+(started|closed|landed|stopped)(?::\s*(.*))?")
 
     @staticmethod
     def _own_line(text: str, ident: str) -> bool:

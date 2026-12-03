@@ -99,8 +99,9 @@
         }
         li.appendChild(el('pre', 'body', ev.text)); break;
       case 'text':
-        var mm = /STAGE\s+([A-Z]{2}-S[0-9a-z-]+)\s+(started|landed|stopped)/g, hit;
-        var fin = /MILESTONE\s+[A-Z]{2}\s+(closed|stopped)/.exec(ev.text || '');
+        // A milestone id: two letters, or <CATEGORY>-<LL>-<NNN> (runner/parser.py MID).
+        var mm = /STAGE\s+((?:[A-Z]{2,5}-[A-Z]{2}-\d{3}|[A-Z]{2})-S[0-9a-z-]+)\s+(started|landed|stopped)/g, hit;
+        var fin = /MILESTONE\s+(?:[A-Z]{2,5}-[A-Z]{2}-\d{3}|[A-Z]{2})\s+(closed|stopped)/.exec(ev.text || '');
         if (fin) { document.getElementById('outcome').textContent = 'milestone ' + fin[1]; if (fin[1] === 'stopped') issue('milestone', ev.text.slice(0, 300)); }
         while ((hit = mm.exec(ev.text || '')) !== null) stageMark(hit[1], hit[2]);
         li = el('li', 'ev text' + (ev.sub ? ' sub' : '')); li.appendChild(time(ev));

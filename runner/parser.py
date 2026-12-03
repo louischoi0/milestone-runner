@@ -137,6 +137,9 @@ class Snapshot:
 
 # ---------------------------------------------------------------- utilities
 
+# A milestone id: two capital letters (AL .. GF, every order written before 2026-12-03), or
+# <CATEGORY>-<LL>-<NNN> (WAL-AB-002; ckdbs docs/rules/rule-document-ids.md). A regex fragment, no group.
+MID = r"(?:[A-Z]{2,5}-[A-Z]{2}-\d{3}|[A-Z]{2})"
 _CELL_SPLIT = re.compile(r"(?<!\\)\|")
 _HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
 _FENCE = re.compile(r"^\s*(```|~~~)")
@@ -212,7 +215,7 @@ def parse_register(text: str) -> tuple[list[Milestone], list[Problem]]:
     milestones: list[Milestone] = []
     problems: list[Problem] = []
     seen: dict[str, int] = {}
-    row = re.compile(r"^\|\s*([A-Z]{2})\s*\|")
+    row = re.compile(rf"^\|\s*({MID})\s*\|")
     for n, line in enumerate(text.splitlines(), start=1):
         if not row.match(line):
             continue
@@ -241,7 +244,7 @@ def parse_register(text: str) -> tuple[list[Milestone], list[Problem]]:
 # ---------------------------------------------------------------- work orders
 
 _STATUS_WORD = re.compile(r"\b(written|opened|open|paused|resumed|reopened|closed|abandoned)\b", re.IGNORECASE)
-_STATUS_LEAD = re.compile(r"^\s*(?:status\s*:\s*)?(?:[A-Z]{2}\s+)?(written|opened|open|paused|resumed|reopened|closed|abandoned)\b",
+_STATUS_LEAD = re.compile(rf"^\s*(?:status\s*:\s*)?(?:{MID}\s+)?(written|opened|open|paused|resumed|reopened|closed|abandoned)\b",
                           re.IGNORECASE)
 FAMILY = {"written": "written", "open": "open", "paused": "paused", "branch-only": "branch-only",
           "closed": "closed", "closed-narrow": "closed", "closed-paper": "closed", "abandoned": "closed"}
@@ -390,7 +393,14 @@ def _mark_state(mark: str) -> str:
 
 
 def parse_items(lines: list[str], secs: list[Section], items_sec: Optional[Section], mid: str) -> list[Item]:
-    iid_rx = re.compile(rf"^(?:\*\*)?({mid}-([QR])\d+[a-z]?)(?:\*\*)?$")
+    # A <CATEGORY>-<LL>-<NNN> order may write its own items by the suffix alone (`Q1`, `R2`; ckdbs
+    # docs/rules/rule-document-ids.md §2.6), and may follow the id with a backticked tag (`Q3 `[quiet-wrong]``).
+    # Every item is kept under its whole id. A two-letter order is read as before: whole ids only.
+    new_form = "-" in mid
+    pre = rf"(?:{re.escape(mid)}-)?" if new_form else rf"{re.escape(mid)}-"
+    tail = r"(?:\s+`[^`]*`)*" if new_form else ""
+    iid_rx = re.compile(rf"^(?:\*\*)?{pre}(([QR])\d+[a-z]?)(?:\*\*)?{tail}$")
+    whole = lambda local: f"{mid}-{local}"
     items: dict[str, Item] = {}
     marks: dict[str, str] = {}
     have_marks = False
@@ -424,7 +434,7 @@ def parse_items(lines: list[str], secs: list[Section], items_sec: Optional[Secti
                 k0, c0 = nonempty[0]
                 m = iid_rx.match(c0.strip())
                 if m:
-                    iid, kind = m.group(1), m.group(2)
+                    iid, kind = whole(m.group(1)), m.group(2)
                     rest = [c for _, c in nonempty[1:]]
                     if marks_table and in_items:
                         have_marks = True
@@ -442,11 +452,11 @@ def parse_items(lines: list[str], secs: list[Section], items_sec: Optional[Secti
 
     if items_sec is not None:
         scan_table_rows(items_sec.start + 1, items_sec.end, True)
-        bullet = re.compile(rf"^\s*(?:[-*+]|\d+\.)\s+\*\*({mid}-([QR])\d+[a-z]?)\b\**\s*(.*)$")
+        bullet = re.compile(rf"^\s*(?:[-*+]|\d+\.)\s+\*\*{pre}(([QR])\d+[a-z]?)\b\**\s*(.*)$")
         for i in range(items_sec.start + 1, items_sec.end):
             m = bullet.match(lines[i])
-            if m and m.group(1) not in items:
-                items[m.group(1)] = Item(m.group(1), m.group(2), clip(strip_md(m.group(3)), 600), i + 1)
+            if m and whole(m.group(1)) not in items:
+                items[whole(m.group(1))] = Item(whole(m.group(1)), m.group(2), clip(strip_md(m.group(3)), 600), i + 1)
     # R items (the order's rules) are usually written in a Rules section.
     rules = find_section(secs, r"\bRules\b")
     if rules is not None:
@@ -512,8 +522,8 @@ def parse_known_gaps(text: str, ids: set[str]) -> tuple[list[Gap], list[Problem]
     sub = ""
     fenced = False
     i = 0
-    owner_rx = re.compile(r"\b([A-Z]{2})-[SQR]\d")
-    head_owner_rx = re.compile(r"\(([A-Z]{2})\)")
+    owner_rx = re.compile(rf"\b({MID})-[SQR]\d")
+    head_owner_rx = re.compile(rf"\(({MID})\)")
     while i < len(lines):
         line = lines[i]
         if _FENCE.match(line):

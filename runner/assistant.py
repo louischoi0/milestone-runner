@@ -18,6 +18,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import signal
 from pathlib import Path
 from typing import Any, Optional
@@ -26,6 +27,7 @@ import httpx
 
 from . import chat
 from .billing import ApiKey
+from .parser import MID
 
 log = logging.getLogger("runner.assistant")
 
@@ -89,11 +91,12 @@ def make_tools(api: Api, proposals: list[dict]):
         return await read("/api/assistant/read/progress")
 
     @tool("milestone", "One milestone: its title, status, open stage, landed stages, all stages, where it is queued "
-          "and its latest status events (KST). Argument: key, the milestone letters, e.g. GB.", {"key": str})
+          "and its latest status events (KST). Argument: key, the milestone id, e.g. GB or WAL-AB-002.", {"key": str})
     async def milestone(args):
         key = str(args.get("key", "")).strip().upper()
-        if not key.isalnum() or len(key) > 8:
-            return {"content": [{"type": "text", "text": "key is the milestone's letters, e.g. GB"}], "is_error": True}
+        if not re.fullmatch(rf"{MID}(?:\.\d{{1,2}})?", key):
+            return {"content": [{"type": "text", "text": "key is the milestone's id, e.g. GB or WAL-AB-002"}],
+                    "is_error": True}
         return await read(f"/api/assistant/read/milestone/{key}")
 
     @tool("run", "One run (a Claude Code session of a milestone): state, outcome, queue, model, times (KST) and its "

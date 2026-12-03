@@ -45,6 +45,7 @@ _OPS = set("();<>|&")
 
 
 _TAG_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+_WF_BRANCH = re.compile(r"wf-([a-z]{2,5}-[a-z]{2}-\d{3}|[a-z]{2})(?:-|$)", re.IGNORECASE)
 MERGE_INTO_DEV = re.compile(r"Merge (?:remote-tracking )?(?:branch )?'?([A-Za-z0-9._/-]+?)'?(?: at ([A-Za-z0-9._-]+))? into dev\b:?\s*(.*)")
 MAX_LANDED = 300
 
@@ -220,7 +221,9 @@ class Publisher:
         rows: list[dict] = []
 
         def add(cid, kind, branch, sha, date, subject, stage=None):
-            mkey = branch[3:].split("-")[0].upper() if branch.startswith("wf-") and len(branch) > 3 else None
+            # wf-<id>[-...]: the id is two letters or <category>-<ll>-<nnn> (runner/parser.py MID), lower case.
+            m = _WF_BRANCH.match(branch)
+            mkey = m.group(1).upper() if m else None
             rows.append({"id": cid, "kind": kind, "branch": branch, "mkey": mkey, "stage": stage, "sha": sha,
                          "date": date, "subject": subject[:200]})
 

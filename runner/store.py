@@ -21,6 +21,7 @@ store's own build (each is recorded as an `issue` of type `store`):
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import struct
@@ -29,7 +30,7 @@ from datetime import datetime, timezone
 from typing import Any, Iterable, Optional
 
 from . import kwp
-from .parser import Snapshot
+from .parser import MID, Snapshot
 
 SNAP_SHIFT = 24
 CHUNK_BYTES = 4000
@@ -165,15 +166,51 @@ def chunks(text: str, limit: int = CHUNK_BYTES) -> list[str]:
     return parts
 
 
+_MKEY = re.compile(rf"({MID})(?:\.(\d{{1,2}}))?")
+_NEW_ID_BASE = 100_000          # above every two-letter key's id (at most 72,999)
+_NEW_SID_BASE = 10 ** 14        # above every two-letter key's session id (below 73,000 * 10**9)
+
+
+def _letters(s: str) -> int:
+    """Capital letters as base-27 digits 1..26: distinct for distinct strings of any length."""
+    v = 0
+    for ch in s:
+        v = v * 27 + ord(ch) - 64
+    return v
+
+
 def mkey_id(mkey: str) -> int:
-    """A stable tuple key for a milestone key: `DY` -> 13301, `AM.2` -> 4002."""
-    base, _, n = mkey.partition(".")
-    if len(base) != 2 or not base.isalpha() or not base.isupper():
+    """A stable tuple key for a milestone key, distinct per key.
+
+    Two letters: `DY` -> 13301, `AM.2` -> 4002 (unchanged; at most 72,999).
+    <CATEGORY>-<LL>-<NNN>: 100,000 + (((category, base 27) * 676 + LL) * 1000 + NNN) * 10 + k, with a
+    duplicate suffix k of 1..9 - below 10**14 for a category of up to five letters."""
+    m = _MKEY.fullmatch(mkey)
+    if not m:
         raise ValueError(f"not a milestone key: {mkey!r}")
+    base, n = m.group(1), m.group(2)
     k = int(n) if n else 1
-    if not 1 <= k <= 99:
+    if len(base) == 2:
+        if not 1 <= k <= 99:
+            raise ValueError(f"not a milestone key: {mkey!r}")
+        return ((ord(base[0]) - 64) * 27 + (ord(base[1]) - 64)) * 100 + k
+    if not 1 <= k <= 9:
         raise ValueError(f"not a milestone key: {mkey!r}")
-    return ((ord(base[0]) - 64) * 27 + (ord(base[1]) - 64)) * 100 + k
+    cat, ll, nnn = base.split("-")
+    ll_code = (ord(ll[0]) - 65) * 26 + (ord(ll[1]) - 65)
+    return _NEW_ID_BASE + ((_letters(cat) * 676 + ll_code) * 1000 + int(nnn)) * 10 + k
+
+
+def ms_session_id(mkey: str, source: str, session: str) -> int:
+    """A stable ms_session id, < 2**48. A two-letter key keeps its old form (key id * 10**9 + a digest);
+    a <CATEGORY>-<LL>-<NNN> key's id is too large for that, so its sessions take a digest of key, source and
+    session in [10**14, 2**48), a range no two-letter key reaches."""
+    mid = mkey_id(mkey)
+    if mid < _NEW_ID_BASE:
+        digest = int.from_bytes(hashlib.sha256(f"{source}:{session}".encode()).digest()[:4], "big")
+        return mid * 10 ** 9 + digest % 10 ** 9
+    digest = int.from_bytes(hashlib.sha256(f"{mkey}|{source}:{session}".encode()).digest()[:8], "big")
+    return _NEW_SID_BASE + digest % (2 ** 48 - _NEW_SID_BASE)
 
 
 def micros(dt: datetime) -> int:

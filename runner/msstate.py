@@ -15,7 +15,6 @@ differs from the state, the page shows it.
 
 from __future__ import annotations
 
-import hashlib
 import re
 import threading
 import time
@@ -23,7 +22,7 @@ from datetime import datetime, timezone
 from typing import Any, Optional
 
 from .parser import STATUSES
-from .store import Store, mkey_id
+from .store import Store, mkey_id, ms_session_id
 
 KINDS = ("imported", "opened", "paused", "resumed", "stage-started", "stage-landed", "stage-unlanded", "stage-stopped",
          "closed", "landed", "pushed", "note", "status", "session-start", "session-heartbeat", "session-end")
@@ -168,8 +167,7 @@ class MsState:
         return self.view(mkey)
 
     def _session(self, mkey, kind, session, source, branch, worktree, run_id, note) -> None:
-        digest = int.from_bytes(hashlib.sha256(f"{source}:{session}".encode()).digest()[:4], "big")
-        sid = mkey_id(mkey) * 10 ** 9 + digest % 10 ** 9      # stable across processes, < 2**48
+        sid = ms_session_id(mkey, source, session)      # stable across processes, < 2**48
         rows = [r for r in self.store.ms_sessions(open_only=False) if r["id"] == sid]
         t = now()
         if rows:

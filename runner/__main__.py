@@ -20,7 +20,7 @@ import re
 import sys
 
 from . import config as config_mod
-from .parser import REGISTER_PATH, parse_register
+from .parser import MID, REGISTER_PATH, parse_register
 from .repo import Mirror
 from .store import Store
 from .sync import Syncer
@@ -41,7 +41,7 @@ def cmd_check(cfg, store: Store, mirror: Mirror) -> int:
         print(f"note: origin/{cfg.branch} is at {head[:9]}, the snapshot at {sha[:9]}; checking the snapshot's commit")
     text = mirror.show(sha, REGISTER_PATH)
     expected, _ = parse_register(text or "")
-    raw_rows = [ln for ln in (text or "").splitlines() if re.match(r"^\|\s*[A-Z]{2}\s*\|", ln)]
+    raw_rows = [ln for ln in (text or "").splitlines() if re.match(rf"^\|\s*{MID}\s*\|", ln)]
     stored = {m["key"]: m for m in store.milestones(latest["id"])}
     bad = 0
     if len(raw_rows) != len(expected) or len(expected) != len(stored):
