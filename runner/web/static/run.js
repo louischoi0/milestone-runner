@@ -1,12 +1,12 @@
-// Live view of one run (W3): the session's messages as they arrive, tool
-// calls folded with their results, the last error on top, approvals and
-// controls. Talks to /runs/<id>/stream (SSE) and /api/runs/<id>/*.
+// Live view of one run (W3): the session's messages as they arrive, newest
+// first, tool calls folded with their results, the last error on top,
+// approvals and controls. An arriving event never moves the page. Talks to
+// /runs/<id>/stream (SSE) and /api/runs/<id>/*.
 (function () {
   var root = document.getElementById('run');
   if (!root) return;
   var id = root.dataset.run;
   var log = document.getElementById('log');
-  var follow = document.getElementById('follow');
   var showThinking = document.getElementById('show-thinking');
   var tools = {};
   var lastSeq = -1;
@@ -18,7 +18,6 @@
     if (text !== undefined && text !== null) e.textContent = text;
     return e;
   }
-  function scroll() { if (follow.checked) window.scrollTo(0, document.body.scrollHeight); }
   var KST_FMT = new Intl.DateTimeFormat('en-GB', {timeZone: 'Asia/Seoul', hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit'});
   function kstTime(ts) { var d = new Date(ts); return isNaN(d) ? (ts || '').slice(11, 19) : KST_FMT.format(d); }   // an event's time, in KST
   function time(ev) { return el('span', 'ts', kstTime(ev.ts || '')); }
@@ -178,8 +177,7 @@
         break;
       default: return;
     }
-    log.appendChild(li);
-    scroll();
+    log.prepend(li);   // newest first; a tool's result goes into its own entry, above
   }
 
   function post(url, body) {
