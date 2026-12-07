@@ -54,6 +54,8 @@ MANUAL_MAX_CHARS = 40_000           # a skill written on the Repos page
 SCAN_EVERY_S = 300                  # a repository with a directory here: read again this often
 FETCH_EVERY_S = 1800                # one read through a fetch of its URL
 AUTOPILOT_STATES = ("off", "on", "done")
+GOAL_STATES = ("open", "done", "dropped")
+GOAL_MAX_CHARS = 3000
 AP_EVERY_MIN_S, AP_EVERY_DEFAULT_S, AP_EVERY_MAX_S = 60, 300, 3600
 
 _scope: ContextVar[Optional[str]] = ContextVar("runner_project", default=None)
@@ -280,6 +282,7 @@ class Sites:
             rows = self.root.project_rows()
         for r in rows:
             self._site_of(r, syncer if r["slot"] == 0 else None)
+            self._goal_from_row(r)
         self.first_key = next(r["key"] for r in rows if r["slot"] == 0)
         cur = None
         with contextlib.suppress(Exception):
@@ -652,6 +655,142 @@ class Sites:
         return [{"id": k["id"], "name": k["name"], "kind": k["kind"], "repo": names.get(k["repo"], "?"),
                  "source": k["source"], "description": k["descr"]}
                 for k in self.skills(key, enabled_only=True)]
+
+    # -- goals (the Goals page) -------------------------------------------------
+    #
+    # A project has a list of goals in the operator's order. The autopilot works on the first open one; when it
+    # says that one is reached, the goal is closed and the next open one is worked on. project.goal holds the
+    # text of the one worked on now (what the autopilot and the assistant are told), kept in step here.
+
+    def _goal_from_row(self, r: dict) -> None:
+        """A project's goal from before the goal list becomes its first goal."""
+        text = (r.get("goal") or "").strip()
+        if not text:
+            return
+        try:
+            if not self.root.goal_rows(r["key"]):
+                self.root.goal_insert({"id": self.new_id(), "project": r["key"], "pos": 1, "text": text,
+                                       "created_at": now()})
+        except Exception:
+            log.exception("project %s: its goal could not be moved to the goal list", r["key"])
+
+    def goals(self, key: Optional[str] = None) -> list[dict]:
+        if self.legacy:
+            return []
+        return self.root.goal_rows(key or self.key())
+
+    def goal(self, gid: int) -> dict:
+        g = None if self.legacy else self.root.goal_row(int(gid))
+        if g is None:
+            raise KeyError("no such goal")
+        return g
+
+    def active_goal(self, key: Optional[str] = None) -> Optional[dict]:
+        """The goal the autopilot works on: the first open one."""
+        return next((g for g in self.goals(key) if g["state"] == "open"), None)
+
+    def _goals_changed(self, key: str) -> None:
+        g = self.active_goal(key)
+        text = g["text"] if g else ""
+        if (self.row(key).get("goal") or "") != text:
+            self.root.project_update(key, goal=text, updated_at=now())
+
+    @staticmethod
+    def _goal_text(text) -> str:
+        text = str(text or "").strip()
+        if not text:
+            raise ValueError("write the goal")
+        if len(text) > GOAL_MAX_CHARS:
+            raise ValueError(f"a goal is at most {GOAL_MAX_CHARS} characters")
+        return text
+
+    def goal_add(self, key: str, text: str, first: bool = False) -> dict:
+        if self.legacy:
+            raise ValueError("this store has no projects")
+        text = self._goal_text(text)
+        with self._lock:
+            rows = self.root.goal_rows(key)
+            if first:
+                pos = min((g["pos"] for g in rows), default=1) - 1
+            else:
+                pos = max((g["pos"] for g in rows), default=0) + 1
+            gid = self.new_id()
+            self.root.goal_insert({"id": gid, "project": key, "pos": pos, "text": text, "created_at": now()})
+            self._goals_changed(key)
+        return self.goal(gid)
+
+    def goal_edit(self, gid: int, text=None, state=None, note=None) -> dict:
+        g = self.goal(gid)
+        upd: dict = {}
+        if text is not None:
+            upd["text"] = self._goal_text(text)
+        if state is not None:
+            if state not in GOAL_STATES:
+                raise ValueError(f"a goal is one of {', '.join(GOAL_STATES)}")
+            upd["state"] = state
+            upd["done_at"] = now() if state != "open" else None
+            if state == "open" and g["state"] != "open":
+                # opened again: after the open goals, before nothing the autopilot works on now
+                upd["pos"] = max((r["pos"] for r in self.root.goal_rows(g["project"]) if r["state"] == "open"),
+                                 default=0) + 1
+            if state == "open" and note is None:
+                upd["note"] = None
+        if note is not None:
+            upd["note"] = str(note)[:1000]
+        if upd:
+            with self._lock:
+                self.root.goal_update(g["id"], updated_at=now(), **upd)
+                self._goals_changed(g["project"])
+        return self.goal(gid)
+
+    def goal_move(self, gid: int, to: int) -> list[dict]:
+        """Moves an open goal to index `to` (0 = first) of its project's open goals. The list is numbered again:
+        the open goals first, the closed ones after them."""
+        g = self.goal(gid)
+        if g["state"] != "open":
+            raise ValueError("a closed goal has no place in the order: open it again first")
+        with self._lock:
+            rows = self.root.goal_rows(g["project"])
+            opened = [r for r in rows if r["state"] == "open" and r["id"] != g["id"]]
+            to = max(0, min(len(opened), int(to)))
+            opened.insert(to, g)
+            rows = opened + [r for r in rows if r["state"] != "open"]
+            for n, r in enumerate(rows, 1):
+                if r["pos"] != n:
+                    self.root.goal_update(r["id"], pos=n)
+            self._goals_changed(g["project"])
+        return self.goals(g["project"])
+
+    def goal_remove(self, gid: int) -> None:
+        g = self.goal(gid)
+        with self._lock:
+            self.root.goal_delete(g["id"])
+            self._goals_changed(g["project"])
+
+    def goal_reached(self, key: str, why: str, gid: Optional[int] = None, reached: bool = True) -> Optional[dict]:
+        """The autopilot's word on the goal it worked on. Reached: the goal is done and the next open one is
+        worked on (the autopilot stays on; with none left it is done). Not reached without the operator: the
+        goal stays open with why, and the autopilot stops. Returns the goal worked on next (None: none)."""
+        g = None
+        if gid is not None:
+            with contextlib.suppress(KeyError):
+                g = self.goal(gid)
+            if g is not None and (g["project"] != key or g["state"] != "open"):
+                g = None
+        g = g or self.active_goal(key)
+        if not reached:
+            if g is not None:
+                self.goal_edit(g["id"], note="needs the operator: " + why)
+            self.autopilot_set(key, state="off", note="Needs you: " + why)
+            return g
+        if g is not None:
+            self.goal_edit(g["id"], state="done", note=why)
+        nxt = self.active_goal(key)
+        if nxt is None:
+            self.autopilot_set(key, state="done", note=why)
+        else:
+            self.autopilot_set(key, tick_at=None, note=f"Goal reached: {why[:400]} Next goal now.")
+        return nxt
 
     # -- autopilot settings ------------------------------------------------------
 

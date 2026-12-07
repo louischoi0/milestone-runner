@@ -85,7 +85,7 @@ class Api:
         return r.json()
 
 
-def make_tools(api: Api, proposals: list[dict], tick: Optional[str] = None):
+def make_tools(api: Api, proposals: list[dict], tick: Optional[str] = None, goal_id: Optional[str] = None):
     """The tools Claude may use: reads of main's state, and propose_action (recorded, not performed). In an
     autopilot tick (`tick`, its message id) propose_action is replaced by act (done at once, within what the
     autopilot may do) and goal_done."""
@@ -187,12 +187,18 @@ def make_tools(api: Api, proposals: list[dict], tick: Optional[str] = None):
             except httpx.HTTPError as e:
                 return {"content": [{"type": "text", "text": f"not done: {type(e).__name__}: {e}"}], "is_error": True}
 
-        @tool("goal_done", "The goal is reached, or cannot be reached without the operator: the autopilot stops. "
-              "why: one or two sentences.", {"why": str})
+        @tool("goal_done", "The goal worked on now is reached (reached = true: it is closed, and the next tick works "
+              "on the operator's next goal, if any), or cannot be reached without the operator (reached = false: it "
+              "stays open and the autopilot stops). why: one or two sentences.", {"why": str, "reached": bool})
         async def goal_done(args):
             try:
-                await api.post(f"/api/assistant/{tick}/goal", {"why": str(args.get("why", ""))})
-                return text("the autopilot is stopped")
+                body = {"why": str(args.get("why", "")), "reached": args.get("reached", True) is not False}
+                if goal_id:
+                    body["goal"] = goal_id
+                r = await api.post(f"/api/assistant/{tick}/goal", body)
+                if r.get("stopped") or not r.get("next"):
+                    return text("the autopilot is stopped")
+                return text("the goal is closed; the next tick works on the next goal: " + str(r["next"])[:300])
             except httpx.HTTPError as e:
                 return {"content": [{"type": "text", "text": f"failed: {e}"}], "is_error": True}
 
@@ -216,9 +222,9 @@ def make_tools(api: Api, proposals: list[dict], tick: Optional[str] = None):
     return reads + [propose_action]
 
 
-def build_tools(api: Api, proposals: list[dict], tick: Optional[str] = None):
+def build_tools(api: Api, proposals: list[dict], tick: Optional[str] = None, goal_id: Optional[str] = None):
     from claude_agent_sdk import create_sdk_mcp_server
-    tools = make_tools(api, proposals, tick)
+    tools = make_tools(api, proposals, tick, goal_id)
     return create_sdk_mcp_server("runner", "1.0.0", tools), [TOOL_PREFIX + t.name for t in tools]
 
 
@@ -248,7 +254,7 @@ class Assistant:
         mid, proposals = job["id"], []
         tick = job.get("kind") == "autopilot"
         api = self.api.of(job["project"]) if job.get("project") else self.api
-        server, allowed = build_tools(api, proposals, mid) if tick else build_tools(api, proposals)
+        server, allowed = build_tools(api, proposals, mid, job.get("goal_id")) if tick else build_tools(api, proposals)
         system = (chat.AUTOPILOT_PROMPT if tick else chat.SYSTEM_PROMPT) + chat.project_block(job.get("info"))
         shown, last_post, error = "", 0.0, None
         try:

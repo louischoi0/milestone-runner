@@ -76,6 +76,9 @@ def test_the_autopilot_may_not_do_what_stays_the_operators():
     block = chat.project_block({"project": "p", "name": "P", "repos": [], "goal": "close WAL",
                                 "skills": [{"id": 7, "name": "plan", "repo": "r", "description": "pick"}]})
     assert "[7] plan (r): pick" in block and "close WAL" in block
+    block = chat.project_block({"project": "p", "name": "P", "repos": [], "goal": "close WAL",
+                                "goals_next": ["measure IO"], "skills": []})
+    assert "worked on now" in block and "- measure IO" in block and "not to be worked on before" in block
 
 
 # ---- a live store ----------------------------------------------------------------
@@ -315,3 +318,93 @@ def test_an_autopilot_tick_runs_with_act_and_goal_done_names_its_project_and_rea
     assert o.max_turns >= chat.AUTOPILOT_MAX_TURNS and "mcp__runner__act" in o.allowed_tools
     assert "The goal:\nclose AB" in seen["prompt"] and "[autopilot] Queued AA." in seen["prompt"]
     assert ("POST", "/api/assistant/91/done", "side") in calls
+
+
+@needs_store
+def test_goals_are_kept_in_order_and_the_autopilot_goes_through_them():
+    c, sites, root, qs = make()
+    first = sites.first_key
+    key = "g" + "".join(random.choices(string.ascii_lowercase, k=7))
+    try:
+        assert c.post("/api/projects", json={"key": key, "url": f"https://example.invalid/{key}.git"},
+                      headers=BROWSER).status_code == 200
+        # no goal: the header's switch cannot start it, and says so
+        page = c.get("/", headers=BROWSER).text
+        assert 'id="ap-toggle"' in page and 'href="/goals"' in page and "no goal" in page
+        assert c.post("/api/autopilot", json={"state": "on"}, headers=BROWSER).status_code == 400
+        assert c.post("/api/goals", json={"text": "  "}, headers=BROWSER).status_code == 400
+        ids = [c.post("/api/goals", json={"text": t}, headers=BROWSER).json()["id"] for t in ("close AA", "close AB")]
+        top = c.post("/api/goals", json={"text": "sync first", "first": True}, headers=BROWSER).json()["id"]
+        order = lambda: [(g["text"], g["state"], g["active"]) for g in c.get("/api/goals", headers=BROWSER).json()["goals"]]
+        assert order() == [("sync first", "open", True), ("close AA", "open", False), ("close AB", "open", False)]
+        assert sites.row(key)["goal"] == "sync first"           # what the autopilot and the assistant are told
+        # moved, edited, dropped
+        assert c.post(f"/api/goals/{top}/move", json={"to": 2}, headers=BROWSER).status_code == 200
+        assert [t for t, _, _ in order()] == ["close AA", "close AB", "sync first"]
+        assert c.post(f"/api/goals/{ids[0]}", json={"text": "close AA, measured"}, headers=BROWSER).status_code == 200
+        assert c.post(f"/api/goals/{top}", json={"state": "dropped"}, headers=BROWSER).status_code == 200
+        assert c.post(f"/api/goals/{top}/move", json={"to": 0}, headers=BROWSER).status_code == 400   # closed
+        page = c.get("/goals", headers=BROWSER)
+        assert page.status_code == 200 and "close AA, measured" in page.text and "Closed goals" in page.text
+
+        # on: a tick names the goal worked on now; the later one is told as waiting
+        assert c.post("/api/autopilot", json={"state": "on", "every": 300}, headers=BROWSER).status_code == 200
+        for m in root.chat_messages():
+            if m["state"] in ("pending", "working"):
+                root.chat_update(m["id"], state="done")
+        job = c.post("/api/assistant/next", headers=ASSISTANT).json()
+        assert job["project"] == key and job["goal"] == "close AA, measured" and job["goal_id"] == ids[0]
+        assert job["info"]["goals_next"] == ["close AB"]
+        # reached: the next goal is worked on at once, the autopilot stays on
+        r = c.post(f"/api/assistant/{job['id']}/goal", json={"why": "AA closed", "goal": job["goal_id"]},
+                   headers=ASSISTANT).json()
+        assert r == {"ok": True, "next": "close AB", "stopped": False}
+        c.post(f"/api/assistant/{job['id']}/done", json={"text": "AA closed."}, headers=ASSISTANT)
+        ap = c.get("/api/autopilot", headers=BROWSER).json()
+        assert ap["state"] == "on" and ap["goal"] == "close AB" and ap["goals_open"] == 1 and ap["goals_done"] == 1
+        job = c.post("/api/assistant/next", headers=ASSISTANT).json()
+        assert job["goal"] == "close AB"
+        # not reached without the operator: the goal stays open with why, the autopilot stops
+        r = c.post(f"/api/assistant/{job['id']}/goal", json={"why": "AB asks for you", "reached": False},
+                   headers=ASSISTANT).json()
+        assert r["stopped"] is True
+        c.post(f"/api/assistant/{job['id']}/done", json={"text": "AB waits."}, headers=ASSISTANT)
+        ap = c.get("/api/autopilot", headers=BROWSER).json()
+        assert ap["state"] == "off" and "AB asks for you" in ap["note"] and ap["goal"] == "close AB"
+        ab = next(g for g in c.get("/api/goals", headers=BROWSER).json()["goals"] if g["text"] == "close AB")
+        assert ab["state"] == "open" and "AB asks for you" in ab["note"]
+        # the last goal reached: the autopilot is done
+        assert c.post("/api/autopilot", json={"state": "on"}, headers=BROWSER).status_code == 200
+        job = c.post("/api/assistant/next", headers=ASSISTANT).json()
+        r = c.post(f"/api/assistant/{job['id']}/goal", json={"why": "AB closed"}, headers=ASSISTANT).json()
+        assert r == {"ok": True, "next": None, "stopped": True}
+        c.post(f"/api/assistant/{job['id']}/done", json={"text": "done"}, headers=ASSISTANT)
+        assert c.get("/api/autopilot", headers=BROWSER).json()["state"] == "done"
+        assert sites.row(key)["goal"] == ""
+        # reopened goes last; removed is gone; another project's goal is not this one's
+        assert c.post(f"/api/goals/{top}", json={"state": "open"}, headers=BROWSER).status_code == 200
+        assert c.post(f"/api/goals/{ids[1]}/remove", headers=BROWSER).status_code == 200
+        assert [(t, st) for t, st, _ in order()] == [("close AA, measured", "done"), ("sync first", "open")]
+        c.post("/api/projects/current", json={"key": first}, headers=BROWSER)
+        assert c.post(f"/api/goals/{top}", json={"state": "done"}, headers=BROWSER).status_code == 404
+    finally:
+        root.setting_put("project", first, datetime.now(timezone.utc))
+        if key in sites.sites:
+            sites.autopilot_set(key, state="off")
+
+
+@needs_store
+def test_a_goal_from_before_the_goal_list_becomes_the_first_goal():
+    c, sites, root, _ = make()
+    key = "m" + "".join(random.choices(string.ascii_lowercase, k=7))
+    first = sites.first_key
+    try:
+        assert c.post("/api/projects", json={"key": key, "url": f"https://example.invalid/{key}.git"},
+                      headers=BROWSER).status_code == 200
+        root.project_update(key, goal="the old single goal")
+        c2, sites2, _, _ = make()           # the next start reads it
+        assert [(g["text"], g["state"]) for g in sites2.goals(key)] == [("the old single goal", "open")]
+        c3, sites3, _, _ = make()           # once
+        assert len(sites3.goals(key)) == 1
+    finally:
+        root.setting_put("project", first, datetime.now(timezone.utc))

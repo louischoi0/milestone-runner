@@ -116,12 +116,16 @@ SCHEMA: dict[str, str] = {
     "skill": "id int64, project varchar(16), repo int64, name varchar(64), kind varchar(16), "
              "descr varchar(1024), source varchar(16), path varchar(512), enabled bool, updated_at timestamp",
     "setting": "id int64, name varchar(32), val varchar(512), updated_at timestamp",
+    # A project's goals (the Goals page): the autopilot works on the first open one by pos, and goes on to the
+    # next when it is reached. state: open | done | dropped; note: how it ended, or why the autopilot stopped on it.
+    "goal": "id int64, project varchar(16), pos int32, text varchar(3200), state varchar(16), "
+            "note varchar(1024) NULL, created_at timestamp, updated_at timestamp, done_at timestamp NULL",
 }
 # A project's own tables: the index of its main repository and its milestones' status and history. The first
 # project's carry no prefix (the rows the runner had before projects); another's are p<slot>_<table>.
 PROJECT_TABLES = ("parse_run", "milestone", "stage", "item", "issue", "text_chunk", "ms_state", "ms_event",
                   "ms_session", "ms_attention", "ms_memo", "work_summary")
-GLOBAL_TABLES = ("project", "repo", "skill", "setting")
+GLOBAL_TABLES = ("project", "repo", "skill", "setting", "goal")
 # Columns added to live tables later: a spare slot each (SPARE 8), nullable,
 # a string at most varchar(16) (sql.md, ALTER TABLE ... ADD COLUMN).
 ADDED_COLUMNS = [
@@ -1060,6 +1064,32 @@ class Store:
 
     def skill_delete(self, sid: int) -> None:
         self.execute("DELETE FROM skill WHERE id = ?", [p_int(sid)])
+
+    def goal_rows(self, project: str) -> list[dict]:
+        return self.query("SELECT * FROM goal WHERE project = ? ORDER BY pos, id", [p_text(project)])
+
+    def goal_row(self, gid: int) -> Optional[dict]:
+        rows = self.query("SELECT * FROM goal WHERE id = ?", [p_int(gid)])
+        return rows[0] if rows else None
+
+    def goal_insert(self, g: dict) -> None:
+        self.execute("INSERT INTO goal (id, project, pos, text, state, note, created_at, updated_at, done_at) "
+                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                     [p_int(g["id"]), p_text(g["project"]), p_int(int(g["pos"]), kwp.T_INT32),
+                      p_text(fit(g["text"], 3200)), p_text(g.get("state") or "open"), p_text(None),
+                      p_ts(g["created_at"]), p_ts(g["created_at"]), p_ts(None)])
+
+    def goal_update(self, gid: int, **f) -> None:
+        enc = {"pos": lambda v: p_int(int(v), kwp.T_INT32), "text": lambda v: p_text(fit(v, 3200)),
+               "state": p_text, "note": lambda v: p_text(None if not v else fit(v, 1000)),
+               "updated_at": p_ts, "done_at": p_ts}
+        cols = [k for k in f if k in enc]
+        if cols:
+            self.execute("UPDATE goal SET " + ", ".join(f"{c} = ?" for c in cols) + " WHERE id = ?",
+                         [enc[c](f[c]) for c in cols] + [p_int(gid)])
+
+    def goal_delete(self, gid: int) -> None:
+        self.execute("DELETE FROM goal WHERE id = ?", [p_int(gid)])
 
     @staticmethod
     def _setting_id(name: str) -> int:

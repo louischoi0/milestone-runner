@@ -371,6 +371,13 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
         if main is not None and not site.first:
             out["github"] = projects_mod.web_url(main["url"]) or ""
             out["branch"] = main["branch"]
+        if not sites.legacy:
+            try:        # the header's autopilot switch, next to the project choice
+                row = sites.row(key)
+                out["ap_bar"] = {"state": row.get("autopilot") or "off", "goal": bool((row.get("goal") or "").strip()),
+                                 "ready": bool(assistant_token)}
+            except (StoreError, KeyError):
+                pass
         return out
 
     def page(request: Request, name: str, ctx: dict, status_code: int = 200):
@@ -1459,8 +1466,10 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
         hist = [h for h in history_of(msgs, aid, key)]
         ticks = [h for h in hist if h["role"] == "autopilot"][-chat.AUTOPILOT_HISTORY:]
         said = [h for h in hist if h["role"] != "autopilot"][-6:]
+        cur = await asyncio.to_thread(sites.active_goal, key)
         return {"id": str(aid), "kind": "autopilot", "project": key, "info": info, "model": model,
-                "goal": row.get("goal") or "", "history": said + ticks}
+                "goal": cur["text"] if cur else (row.get("goal") or ""), "goal_id": str(cur["id"]) if cur else None,
+                "history": said + ticks}
 
     async def own_msg(mid: int, states: tuple) -> Optional[dict]:
         m = await asyncio.to_thread(root_store.chat_get, mid)
@@ -1552,14 +1561,27 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
         if m is None or m["role"] != "autopilot":
             raise HTTPException(409, "no autopilot tick is running with that id")
         why = " ".join(str(body.get("why", "")).split())[:900] or "goal reached"
-        await asyncio.to_thread(sites.autopilot_set, msg_project(m), state="done", note=why)
-        log.info("autopilot %s: done: %s", msg_project(m), why)
-        return {"ok": True}
+        reached = chat.as_bool(body.get("reached", True))
+        try:
+            gid = int(body["goal"]) if body.get("goal") not in (None, "") else None
+        except (TypeError, ValueError):
+            gid = None
+        key = msg_project(m)
+        nxt = await asyncio.to_thread(sites.goal_reached, key, why, gid, reached)
+        log.info("autopilot %s: goal %s: %s", key, "reached" if reached else "needs the operator", why)
+        if not reached:
+            return {"ok": True, "next": None, "stopped": True}
+        return {"ok": True, "next": nxt["text"] if nxt else None, "stopped": nxt is None}
 
     def autopilot_view(key: Optional[str] = None) -> dict:
         key = key or sites.key()
         row = sites.row(key)
+        gs = sites.goals(key) if not sites.legacy else []
+        cur = next((g for g in gs if g["state"] == "open"), None)
         return {"project": key, "state": row.get("autopilot") or "off", "goal": row.get("goal") or "",
+                "goal_id": str(cur["id"]) if cur else None,
+                "goals_open": sum(1 for g in gs if g["state"] == "open"),
+                "goals_done": sum(1 for g in gs if g["state"] == "done"),
                 "model": row.get("ap_model") or chat.DEFAULT_MODEL,
                 "every": int(row.get("ap_every") or projects_mod.AP_EVERY_DEFAULT_S),
                 "gate": autopilot_gate(key), "note": row.get("ap_note") or "",
@@ -1580,8 +1602,7 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
         with_projects()
         key = sites.key()
         f: dict = {}
-        if "goal" in body:
-            f["goal"] = str(body["goal"])
+        goal_text = str(body["goal"]) if "goal" in body else None
         if body.get("model"):
             if body["model"] not in dict(chat.MODELS):
                 raise HTTPException(400, f"model is one of {', '.join(k for k, _ in chat.MODELS)}")
@@ -1596,10 +1617,16 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
             if "gate" in body:
                 root_store.setting_put(f"ap_gate:{key}", "on" if chat.as_bool(body["gate"]) else "off",
                                        datetime.now(timezone.utc))
-            goal = f.get("goal", sites.row(key).get("goal") or "")
+            if goal_text is not None and goal_text.strip():
+                # an older client's single goal: it names the goal worked on now (or the first one)
+                cur = sites.active_goal(key)
+                if cur is None:
+                    sites.goal_add(key, goal_text)
+                elif cur["text"] != goal_text.strip():
+                    sites.goal_edit(cur["id"], text=goal_text)
             if f.get("state") == "on":
-                if not goal.strip():
-                    raise ValueError("the autopilot needs a goal")
+                if sites.active_goal(key) is None:
+                    raise ValueError("the autopilot needs a goal: add one on the Goals page")
                 if not assistant_token:
                     raise ValueError("the assistant is not set up (RUNNER_ASSISTANT_TOKEN): no session can run the autopilot")
                 f["tick_at"] = None             # the first tick is due at once
@@ -1706,7 +1733,9 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
             d = sites.describe(key)
             info["repos"] = [r for r in ([d["main"]] if d["main"] else []) + d["subs"]]
             info["skills"] = sites.catalog(key)
-            info["goal"] = sites.row(key).get("goal") or ""
+            gs = [g for g in sites.goals(key) if g["state"] == "open"]
+            info["goal"] = gs[0]["text"] if gs else ""
+            info["goals_next"] = [g["text"][:300] for g in gs[1:6]]
         except (StoreError, KeyError):
             log.exception("project %s could not be described", key)
         return info
@@ -2035,6 +2064,84 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
             raise HTTPException(503, f"store unavailable: {e}")
         return page(request, "repos.html", {"snap": snap, "repos": repos, "project_rows": rows,
                                             "skill_max": projects_mod.MANUAL_MAX_CHARS})
+
+    def goal_view(g: dict, active_id) -> dict:
+        return {"id": str(g["id"]), "text": g["text"], "state": g["state"], "note": g.get("note") or "",
+                "active": g["id"] == active_id,
+                "created": kst(g["created_at"], "%Y-%m-%d %H:%M"),
+                "done": kst(g["done_at"], "%Y-%m-%d %H:%M") if g.get("done_at") else ""}
+
+    def goals_list() -> list[dict]:
+        gs = sites.goals()
+        cur = next((g["id"] for g in gs if g["state"] == "open"), None)
+        return [goal_view(g, cur) for g in gs]
+
+    def own_goal(gid) -> dict:
+        with_projects()
+        try:
+            g = sites.goal(int(gid))
+        except (KeyError, ValueError, TypeError):
+            raise HTTPException(404, "no such goal")
+        if g["project"] != sites.key():
+            raise HTTPException(404, "no such goal")
+        return g
+
+    @app.get("/goals", response_class=HTMLResponse)
+    def goals_page(request: Request):
+        with_projects()
+        try:
+            snap = store.latest()
+            goals = goals_list()
+        except StoreError as e:
+            raise HTTPException(503, f"store unavailable: {e}")
+        return page(request, "goals.html", {"snap": snap, "goals": goals, "chat_models": chat.MODELS,
+                                            "goal_max": projects_mod.GOAL_MAX_CHARS})
+
+    @app.get("/api/goals")
+    def api_goals():
+        with_projects()
+        try:
+            return {"project": sites.key(), "goals": goals_list(), "autopilot": autopilot_view()}
+        except StoreError as e:
+            raise refuse(e)
+
+    @app.post("/api/goals")
+    def api_goal_add(body: dict = Body(...)):
+        with_projects()
+        try:
+            g = sites.goal_add(sites.key(), str(body.get("text", "")), first=chat.as_bool(body.get("first", False)))
+        except (ValueError, KeyError, StoreError) as e:
+            raise refuse(e)
+        log.info("goal %s added to %s", g["id"], sites.key())
+        return {"ok": True, "id": str(g["id"]), "goals": goals_list()}
+
+    @app.post("/api/goals/{gid}")
+    def api_goal_edit(gid: int, body: dict = Body(...)):
+        g = own_goal(gid)
+        try:
+            sites.goal_edit(g["id"], text=body.get("text"), state=body.get("state"))
+        except (ValueError, KeyError, StoreError) as e:
+            raise refuse(e)
+        return {"ok": True, "goals": goals_list()}
+
+    @app.post("/api/goals/{gid}/move")
+    def api_goal_move(gid: int, body: dict = Body(...)):
+        g = own_goal(gid)
+        try:
+            sites.goal_move(g["id"], int(body.get("to", 0)))
+        except (ValueError, TypeError, KeyError, StoreError) as e:
+            raise refuse(e if not isinstance(e, TypeError) else ValueError("to is a position"))
+        return {"ok": True, "goals": goals_list()}
+
+    @app.post("/api/goals/{gid}/remove")
+    def api_goal_remove(gid: int):
+        g = own_goal(gid)
+        try:
+            sites.goal_remove(g["id"])
+        except (KeyError, StoreError) as e:
+            raise refuse(e)
+        log.info("goal %s removed from %s", g["id"], sites.key())
+        return {"ok": True, "goals": goals_list()}
 
     @app.get("/api/projects")
     def api_projects():

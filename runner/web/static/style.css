@@ -674,3 +674,29 @@ summary, label[for], label:has(> input[type="checkbox"]), label:has(> input[type
 .chat-action.chat-refused { border-left: 3px solid var(--warn); }
 .panel-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: var(--s3); }
 .panel-head h2 { margin-bottom: var(--s2); }
+
+/* The header's autopilot switch and the Goals page */
+.ap-switch { display: inline-flex; align-items: center; gap: var(--s2); margin-left: var(--s3); font-size: 0.82rem; }
+.ap-toggle { display: inline-flex; align-items: center; gap: var(--s2); cursor: pointer; color: var(--muted); font-weight: 500; }
+.ap-toggle input { position: absolute; opacity: 0; width: 1px; height: 1px; }
+.ap-track { position: relative; width: 32px; height: 18px; border-radius: 9px; background: var(--line-strong); transition: background .15s; flex: none; }
+.ap-track::after { content: ""; position: absolute; top: 2px; left: 2px; width: 14px; height: 14px; border-radius: 50%; background: #fff; transition: transform .15s; }
+.ap-toggle input:checked + .ap-track { background: var(--accent); }
+.ap-toggle input:checked + .ap-track::after { transform: translateX(14px); }
+.ap-toggle input:focus-visible + .ap-track { outline: 2px solid var(--accent); outline-offset: 2px; }
+.ap-toggle input:disabled + .ap-track { opacity: .5; }
+.ap-switch-state { color: var(--muted); text-decoration: none; white-space: nowrap; }
+.ap-switch[data-state="on"] .ap-switch-state { color: var(--accent); font-weight: 600; }
+.ap-goal-now { margin-top: var(--s2); display: grid; gap: 2px; }
+.ap-goal-now > div { white-space: pre-wrap; }
+.goal-list { list-style: none; margin: var(--s2) 0; padding: 0; display: grid; gap: var(--s2); }
+.goal { padding: var(--s3); border: 1px solid var(--line); border-radius: var(--r2); display: grid; gap: var(--s2); }
+.goal.active { border-color: var(--accent); }
+.goal-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2); }
+.goal-n { font-family: var(--mono); font-weight: 600; min-width: 1.5em; }
+.goal-act { margin-left: auto; display: inline-flex; gap: var(--s1); }
+.goal-act button { height: 28px; padding: 0 var(--s2); font-size: 0.82rem; }
+.goal-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.goal-note { white-space: pre-wrap; }
+#goals-closed summary { cursor: pointer; }
+@media (max-width: 720px) { .ap-switch { margin-left: 0; } .goal-act { margin-left: 0; } }

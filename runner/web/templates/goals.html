@@ -1,0 +1,95 @@
+{% extends "base.html" %}
+{% block title %}Goals · {{ project.name }}{% endblock %}
+{% block body %}
+{% set open_goals = goals|selectattr('state', 'equalto', 'open')|list %}
+{% set closed_goals = goals|rejectattr('state', 'equalto', 'open')|list %}
+<div class="page-head">
+  <h1>Goals <span class="muted">· {{ project.name }}</span></h1>
+  <p class="muted small">The autopilot works on the first open goal. When its orchestration session says that goal is reached, the goal is closed and the next one is worked on; with none left, the autopilot stops. A goal it cannot reach without you stays open with why, and the autopilot stops. Switch the autopilot on or off next to the project choice at the top.</p>
+</div>
+
+<section class="panel" id="goals" data-max="{{ goal_max }}">
+  <div class="panel-head"><h2>Open goals <span class="count">{{ open_goals|length }}</span></h2><span class="muted small" id="goals-msg" role="status" aria-live="polite"></span></div>
+  {% if open_goals %}
+  <ol class="goal-list">
+    {% for g in open_goals %}
+    <li class="goal{{ ' active' if g.active }}" data-id="{{ g.id }}" data-index="{{ loop.index0 }}">
+      <div class="goal-head">
+        <span class="goal-n">{{ loop.index }}</span>
+        {% if g.active %}<span class="pill sched-running">worked on now</span>{% else %}<span class="pill sched-idle">waiting</span>{% endif %}
+        <span class="muted small">added {{ g.created }} KST</span>
+        <span class="goal-act">
+          <button type="button" class="goal-up" title="Move up"{{ ' disabled' if loop.first }} aria-label="Move up">↑</button>
+          <button type="button" class="goal-down" title="Move down"{{ ' disabled' if loop.last }} aria-label="Move down">↓</button>
+          <button type="button" class="goal-edit">Edit</button>
+          <button type="button" class="goal-state" data-to="done" title="Close it as reached: the autopilot goes on to the next goal">Done</button>
+          <button type="button" class="goal-state" data-to="dropped" title="Close it unreached: the autopilot does not work on it">Drop</button>
+          <button type="button" class="goal-remove danger" title="Delete this goal">Remove</button>
+        </span>
+      </div>
+      <div class="goal-text">{{ g.text }}</div>
+      {% if g.note %}<div class="goal-note muted small">{{ g.note }}</div>{% endif %}
+      <form class="goal-edit-form skill-form" hidden autocomplete="off">
+        <textarea name="text" rows="4" maxlength="{{ goal_max }}" required>{{ g.text }}</textarea>
+        <div class="form-end"><span class="muted small goal-form-msg" role="status"></span><button type="button" class="goal-cancel">Cancel</button><button type="submit" class="primary">Save</button></div>
+      </form>
+    </li>
+    {% endfor %}
+  </ol>
+  {% else %}
+  <p class="muted">No open goal. Add one below; the autopilot works on the first.</p>
+  {% endif %}
+  <details class="repo-add" id="goal-add"{{ ' open' if not open_goals }}>
+    <summary>Add a goal</summary>
+    <form id="goal-add-form" class="skill-form" autocomplete="off">
+      <label>Goal <span class="muted">(what done looks like; the orchestration session works toward it and judges when it is reached)</span>
+        <textarea name="text" rows="4" maxlength="{{ goal_max }}" required placeholder="e.g. close every open WAL milestone, one queue at a time, with each close measured"></textarea></label>
+      <label class="check"><input type="checkbox" name="first"> Put it first (worked on next)</label>
+      <div class="form-end"><span class="muted small" id="goal-add-msg" role="status"></span><button type="submit" class="primary">Add goal</button></div>
+    </form>
+  </details>
+</section>
+
+<section class="panel" id="autopilot" aria-labelledby="ap-title">
+  <div class="sched-head"><h2 id="ap-title">Autopilot <span class="muted">· {{ project.name }}</span></h2>
+    <span class="pill" id="ap-state">…</span>
+    <span class="muted small" id="ap-last"></span>
+    <a class="more" href="/repos">Skills →</a></div>
+  <p class="muted small">On each tick the project's orchestration session reads the board, the queues and the sessions, reads the project's skills, queues milestones on the workers and steers their sessions toward the goal worked on now. A milestone that asks for you, an approval a session holds, a milestone's status and a paused queue stay yours. Each tick reports in the Assistant tab on the board.</p>
+  <form id="ap-form" class="ap-form" autocomplete="off">
+    <div class="chat-row">
+      <label class="inline-field">Model <select id="ap-model">{% for k, n in chat_models %}<option value="{{ k }}">{{ n }}</option>{% endfor %}</select></label>
+      <label class="inline-field">Every <select id="ap-every"><option value="120">2 min</option><option value="300">5 min</option><option value="600">10 min</option><option value="1800">30 min</option><option value="3600">60 min</option></select></label>
+      <label class="check" title="The work the autopilot queues runs with the auto gate on: the runner's policy answers the tool calls it can, and refuses what it must"><input type="checkbox" id="ap-gate" checked> Queue with auto gate</label>
+      <span class="muted small" id="ap-msg" role="status" aria-live="polite"></span>
+      <button type="submit" class="primary" id="ap-save">Save settings</button>
+    </div>
+  </form>
+  <div class="muted small ap-note" id="ap-note"></div>
+</section>
+
+{% if closed_goals %}
+<section class="panel" id="goals-closed">
+  <details>
+    <summary class="panel-head"><h2>Closed goals <span class="count">{{ closed_goals|length }}</span></h2></summary>
+    <ul class="goal-list closed">
+      {% for g in closed_goals|sort(attribute='done', reverse=true) %}
+      <li class="goal" data-id="{{ g.id }}">
+        <div class="goal-head">
+          <span class="pill {{ 'q-done' if g.state == 'done' else 'q-removed' }}">{{ 'reached' if g.state == 'done' else 'dropped' }}</span>
+          {% if g.done %}<span class="muted small">{{ g.done }} KST</span>{% endif %}
+          <span class="goal-act">
+            <button type="button" class="goal-state" data-to="open" title="Open it again, last in the order">Reopen</button>
+            <button type="button" class="goal-remove danger">Remove</button>
+          </span>
+        </div>
+        <div class="goal-text">{{ g.text }}</div>
+        {% if g.note %}<div class="goal-note muted small">{{ g.note }}</div>{% endif %}
+      </li>
+      {% endfor %}
+    </ul>
+  </details>
+</section>
+{% endif %}
+{% endblock %}
+{% block scripts %}<script src="/static/goals.js" defer></script><script src="/static/autopilot.js" defer></script>{% endblock %}

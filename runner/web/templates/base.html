@@ -18,12 +18,23 @@
       <option value="+">+ New project…</option>
     </select>
   </label>
+  {% if ap_bar is defined %}
+  <span class="ap-switch" id="ap-switch" data-state="{{ ap_bar.state }}" data-goal="{{ '1' if ap_bar.goal }}" data-ready="{{ '1' if ap_bar.ready }}">
+    <label class="ap-toggle" title="Autopilot of {{ project.name }}: on, its orchestration session works through the project's goals on its own, a tick at a time. The goals and the settings are on the Goals page.">
+      <input type="checkbox" id="ap-toggle" role="switch"{{ ' checked' if ap_bar.state == 'on' }}{{ ' disabled' if not ap_bar.ready }}>
+      <span class="ap-track" aria-hidden="true"></span>
+      <span class="ap-toggle-label">Autopilot</span>
+    </label>
+    <a class="ap-switch-state" id="ap-switch-state" href="/goals">{{ 'on' if ap_bar.state == 'on' else ('goals done' if ap_bar.state == 'done' else 'off') }}{{ ' · no goal' if not ap_bar.goal }}</a>
+  </span>
+  {% endif %}
   {% endif %}
   <nav>
     <a href="/" class="{{ 'on' if request.url.path == '/' }}">Board</a>
     <a href="/issues" class="{{ 'on' if request.url.path.startswith('/issues') }}">Issues</a>
     <a href="/queue" class="{{ 'on' if request.url.path.startswith('/queue') }}">Queue</a>
     <a href="/runs" class="{{ 'on' if request.url.path.startswith('/runs') }}">Runs</a>
+    {% if ap_bar is defined %}<a href="/goals" class="{{ 'on' if request.url.path.startswith('/goals') }}">Goals</a>{% endif %}
     {% if projects is defined and projects_on %}<a href="/repos" class="{{ 'on' if request.url.path.startswith('/repos') }}">Repos</a>{% endif %}
     {% set head = (sync.last_commit if sync and sync.last_commit else (snap.commit if snap else None)) %}
     {% if head %}<a id="sync-commit" class="sync-commit" href="{{ github }}/commit/{{ head }}" title="Last synced commit on origin/{{ branch }}"><code>{{ head|short }}</code></a>{% endif %}
@@ -77,6 +88,7 @@
 {% if snap %}<script src="/static/app.js" defer></script>{% endif %}
 {% if attention is defined %}<script src="/static/attn.js" defer></script>{% endif %}
 {% if projects is defined and projects_on %}<script src="/static/project.js" defer></script>{% endif %}
+{% if ap_bar is defined %}<script src="/static/apswitch.js" defer></script>{% endif %}
 {% block scripts %}{% endblock %}
 {% if sync is not none %}<script src="/static/sync.js" defer></script><script src="/static/publish.js" defer></script>{% endif %}
 </body>

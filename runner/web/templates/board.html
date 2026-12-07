@@ -124,20 +124,8 @@
   <div class="sched-head"><h2 id="ap-title">Autopilot <span class="muted">· {{ project.name }}</span></h2>
     <span class="pill" id="ap-state">…</span>
     <span class="muted small" id="ap-last"></span>
-    <a class="more" href="/repos">Skills →</a></div>
-  <p class="muted small">With a goal, the project's orchestration session works on its own, a tick at a time: it reads the board, the queues and the sessions, reads the project's skills, queues milestones on the workers and steers their sessions toward the goal. A milestone that asks for you, an approval a session holds, a milestone's status and a paused queue stay yours. Each tick reports in the Assistant tab below.</p>
-  <form id="ap-form" class="ap-form" autocomplete="off">
-    <label class="ap-goal">Goal <span class="muted">(the furthest aim: what done looks like)</span>
-      <textarea id="ap-goal" rows="3" maxlength="3000" placeholder="e.g. close every open WAL milestone, one queue at a time, with each close measured"></textarea></label>
-    <div class="chat-row">
-      <label class="inline-field">Model <select id="ap-model">{% for k, n in chat_models %}<option value="{{ k }}">{{ n }}</option>{% endfor %}</select></label>
-      <label class="inline-field">Every <select id="ap-every"><option value="120">2 min</option><option value="300">5 min</option><option value="600">10 min</option><option value="1800">30 min</option><option value="3600">60 min</option></select></label>
-      <label class="check" title="The work the autopilot queues runs with the auto gate on: the runner's policy answers the tool calls it can, and refuses what it must"><input type="checkbox" id="ap-gate" checked> Queue with auto gate</label>
-      <span class="muted small" id="ap-msg" role="status" aria-live="polite"></span>
-      <button type="button" id="ap-save">Save</button>
-      <button type="submit" class="primary" id="ap-go">Start</button>
-    </div>
-  </form>
+    <a class="more" href="/goals">Goals &amp; settings →</a></div>
+  <div class="ap-goal-now"><span class="muted small">Goal worked on now</span><div id="ap-goal-now">…</div></div>
   <div class="muted small ap-note" id="ap-note"></div>
 </section>
 <script src="/static/autopilot.js" defer></script>
