@@ -23,6 +23,7 @@
   {% if s.current %}
     <p>Running <a class="mid" href="/m/{{ s.current.mkey }}">{{ s.current.mkey }}</a> {{ scope(s.current) }}
       {% if s.current.auto_gate %}<span class="badge wait">auto gate</span>{% endif %}
+      {% if s.current.blocking %}<span class="badge conflict" title="this queue pauses when the item ends asking for you">blocking</span>{% endif %}
       <span class="badge model">{{ (cur_run.model_used if cur_run else None) or s.current.model or 'default' }}</span>
       {% if s.current.run_id %}— <a href="/runs/{{ s.current.run_id }}">run {{ s.current.run_id }}</a>{% if cur_run %}: {{ cur_run.state }}{% endif %}{% else %}— starting{% endif %}</p>
     {% if cur_run and cur_run.state in ('idle', 'waiting', 'interrupted') and not cur_run.finished_marker %}
@@ -31,7 +32,7 @@
   {% elif s.waiting_on %}
     <p class="muted">{{ s.waiting_on }}</p>
   {% elif s.paused %}
-    <p class="muted">Paused: nothing new starts in this queue. A failed or stopped item pauses its queue; resume it to go on.</p>
+    <p class="muted">Paused: nothing new starts in this queue, by your pause or by a <b>blocking</b> item that ended asking for you. Resume it to go on.</p>
   {% elif not s.queued %}
     <p class="muted">This queue is empty. Add a milestone from its page: choose the queue, then <b>Into queue</b>.</p>
   {% endif %}
@@ -46,7 +47,7 @@
       <b>{{ loop.index }}.</b>
       <a class="mid" href="/m/{{ i.mkey }}">{{ i.mkey }}</a> <span>{{ titles.get(i.mkey, '')[:90] }}</span>
     </div>
-    <div class="issue-src muted">{{ scope(i) }}{% if i.auto_gate %} · <span class="badge wait">auto gate</span>{% endif %}
+    <div class="issue-src muted">{{ scope(i) }}{% if i.auto_gate %} · <span class="badge wait">auto gate</span>{% endif %}{% if i.blocking %} · <span class="badge conflict" title="this queue pauses when the item ends asking for you">blocking</span>{% endif %}
       · <span class="badge model">{{ i.model or 'default' }}</span>
       · <span class="badge {{ 'wait' if i.billing == 'api' else 'model' }}">{{ 'API key' if i.billing == 'api' else 'subscription' }}</span>
       · added {{ i.added_at|kst('%m-%d %H:%M') }}{% if i.resume_of %} · resumes run {{ i.resume_of }}{% endif %}
@@ -72,7 +73,10 @@
       <label>Note to the session
         <textarea name="note" rows="3" maxlength="4000">{{ i.note or '' }}</textarea>
       </label>
-      <label class="check"><input type="checkbox" name="auto_gate" {{ 'checked' if i.auto_gate }}> Auto gate</label>
+      <div class="check-row">
+        <label class="check"><input type="checkbox" name="auto_gate" {{ 'checked' if i.auto_gate }}> Auto gate</label>
+        <label class="check" title="On: when this item ends asking for you (stopped or failed), this queue pauses and its next item does not start. Off: the milestone is flagged and the queue goes on."><input type="checkbox" name="blocking" {{ 'checked' if i.blocking }}> Blocking</label>
+      </div>
       <div class="buttons">
         <button type="submit" class="primary">Save changes</button>
         <button type="button" data-act="remove" class="danger">Dequeue</button>
@@ -90,7 +94,9 @@
 {% endfor %}
 <p class="muted">One flow per queue: its scheduler runs the head of the queue, and starts the next when that run writes
   its end marker (<code>MILESTONE &lt;id&gt; closed</code>, or <code>STAGE &lt;id&gt; landed</code> for a one-stage item).
-  A run that stops, fails or ends with <code>stopped</code> pauses its own queue only.</p>
+  A run that fails or ends with <code>stopped</code> asks for you: that is kept on its milestone and shown as an alert on
+  every page, and the queue goes on with its next item. Only an item queued with <b>Blocking</b> on pauses its own queue
+  when it ends that way, or when you stop it.</p>
 
 <h2 id="history">History{% if history %} <span class="count">{{ history|length }}</span>{% endif %}</h2>
 {% if history %}

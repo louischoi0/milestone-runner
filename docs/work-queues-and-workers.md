@@ -93,9 +93,25 @@ and `run` row.
   goes on when that run is finished.
 - End marker `MILESTONE <id> closed` / `STAGE <id> landed` → the item is
   `done`, the session is stopped, the next item starts.
-- End marker `stopped`, a failed run, or a run the operator stopped → the
-  item is `failed` / `stopped` and **this queue** pauses.
-- A run waiting for the operator holds this queue's flow.
+- End marker `stopped`, or a failed run → the item is `failed`, and its
+  **milestone asks for the operator** (operator, 2026-12-05): that is kept
+  on the milestone alone, as one row of `ms_attention` (the milestone, when,
+  the item, its run and queue, the item's outcome as the reason), and every
+  page shows it as an alert. The queue is **not** paused: its next item
+  starts. A milestone works in its own worktree on its own branch, so the
+  next one does not start over a half-landed one.
+- A run the operator stopped → the item is `stopped`; no alert (it is the
+  operator's own act), and the queue goes on.
+- **Blocking** (an item's setting, beside auto gate; off unless set): an
+  item queued with `blocking` on keeps the rule from before 2026-12-05.
+  When it ends `failed` or `stopped`, **this queue** pauses until the
+  operator resumes it. A failed one is flagged as well.
+- The alert of a milestone goes when the operator answers it: the milestone
+  is queued again (**Queue again**, or a new item), its status is set on its
+  page, it is closed (by a session too), or the alert is dismissed.
+- A run waiting for the operator with its session open (auto gate off, a
+  held approval) holds this queue's flow: a worker runs one session at a
+  time. It is in the alert as well (`waiting`), read live, not stored.
 - Pause and resume are per queue.
 
 ### 3.4 Rules across queues
@@ -139,11 +155,13 @@ Every `TICK_S` = 3 s, or at once when main wakes it:
    - idle or interrupted with an end marker → `finish(done | failed)`, then
      stop the session (the item ends first: a lost answer in between must
      not be read as a stop by the operator);
-   - `lost` → `queued` to resume; `stopped` → `finish(stopped)`, pause;
-     anything else not active → `finish(failed)`, pause.
+   - `lost` → `queued` to resume; `stopped` → `finish(stopped, pause)`;
+     anything else not active → `finish(failed, pause)`. `pause` is the
+     flow's word that the item did not end well; main pauses the queue for
+     it only when the item is blocking (§3.3).
 3. Otherwise `claim()`; with an item, start its run (`resume` session for
    `resume_mode = resume`, a handoff for `handoff`), then
-   `item_update(run_id=...)`. A start that fails → `finish(failed)`, pause.
+   `item_update(run_id=...)`. A start that fails → `finish(failed, pause)`.
 
 At its start a flow calls `recover_running()`: an item left `running` by the
 previous worker process goes back to `queued` to resume.
@@ -200,7 +218,7 @@ Response: `{"commands": [...]}`.
 | `wake` | — | runs a tick of its flow now |
 | `start` | `id`, `args` (mkey, mid, sid, order_path, note, resume_of, handoff_of, auto_gate, model, billing) | starts a run; answers with a `result` op |
 | `send` | `run`, `text` | a prompt to the session |
-| `interrupt` | `run` | interrupts the turn |
+| `interrupt` | `run`, `then` (optional) | interrupts the turn. With `then` ("interrupt and say", 2026-12-05): the text is given to the session as a prompt once the interrupted turn has ended (the worker waits up to 15 s for that end); with no turn running nothing is interrupted and the text is a plain prompt |
 | `stop` | `run` | stops the session |
 | `auto_gate` | `run`, `on` | switches auto gate |
 | `answer` | `run`, `aid`, `allow`, `note` | answers an approval |
@@ -250,7 +268,7 @@ Request `{"m": method, "a": {args}}`. The queue is the token's.
 | `running_item` | — | `{item}` — this queue's `running` item or null |
 | `claim` | — | `{}` (paused, empty, one already running), `{waiting: why}`, or `{item, milestone: {mid, order_path}, resume: {id, session_id}}` |
 | `item_update` | `qid`, `fields` (`run_id, started_at, outcome, state=queued, resume_of, resume_mode`) | `{}`; only on this queue's running item |
-| `finish` | `qid`, `state` (`done` \| `failed` \| `stopped`), `outcome`, `pause` | `{}`; `pause` pauses this queue only; a repeated call is ignored |
+| `finish` | `qid`, `state` (`done` \| `failed` \| `stopped`), `outcome`, `pause` | `{}`; `pause` says the item did not end well: main pauses this queue only, and only for a blocking item; `failed` raises the milestone's alert; a repeated call is ignored |
 | `recover_running` | — | `{requeued: n}` |
 
 ---
@@ -286,6 +304,18 @@ Request `{"m": method, "a": {args}}`. The queue is the token's.
 | queue page | a section per queue with its own pause/resume and items; one history list, each item with its queue |
 | milestone page, **Change status** | `POST /api/milestones/{key}/status`, `{"status", "note"}` (operator, 2026-12-03). The status is recorded as the operator's event, and the queues follow it: `paused`, `closed`, `closed-narrow`, `closed-paper` and `abandoned` stop the milestone's active run (its session is kept) and take its items out of the queues - `removed` for `paused` and `abandoned`, `done` for a closed one - **without pausing the queue**, so its next item starts; `open`, `written` and `branch-only` leave the queues as they are. Nothing is changed when the run's worker is offline or the item is only being started (409). Which statuses take a milestone out is CLA's reading of "the milestone moves to match the input" |
 | header, publish icon | a dialog of what origin holds that `main` lacks, to tick (operator, 2026-12-03): `dev`; each branch merged into `dev` since `main` (the commit that was merged); each `wf-*` head not on `dev`; other heads not on `dev`. A branch merges whole, so a row names the other rows it contains. **Hook**: a tag name (and message) - the tag is made annotated on the merged `main`, and `main` and the tag go in one `git push --atomic`. `GET /api/publish/preview`, `POST /api/publish` `{"picks": [{"id", "sha"}], "tag", "message"}`; a row that moved on origin since it was shown, or a tag origin already has, is refused (400). `main` is merged back into `dev` only when `main` had commits `dev` lacked and everything ticked is on `dev` (`runner/web/publish.py`) |
+| board, **Prompt** box | tabs choose where a prompt goes (operator, 2026-12-05): **Assistant** - the conversation with the assistant (`runner/chat.py`); one tab per **working session** open now, named by its milestone. In a session's tab the box shows that session's latest lines (its run's stream, the last 200 events, then the new ones), the tool calls it holds for the operator (Allow / Deny), its state, auto gate, **Interrupt** and **Stop run**; what is typed goes straight to the session, no model in between. A session at work reads a prompt between two tool calls and nothing is cut (`docs/session-handoff.md`); with **Interrupt the running turn first** the turn is cut and the prompt starts the next one. A handoff gives the milestone a new run: the tab stays on the milestone and follows it. The milestone page's live banner links to its tab (`/?s=<key>#chat`) |
+| `GET /api/sessions` | `{"sessions": [{mkey, run, sid, queue, label, online, state, outcome, auto_gate, model, finished, started_at, pending}]}`: every working session open now, across the workers |
+| `POST /api/sessions/{key}/prompt` | `{"text", "interrupt": bool}` to the milestone's active run, whichever run that is; no active run, or its worker offline = 409. `POST /api/sessions/{key}/interrupt` interrupts it. The operator's key or cookie only: not a worker's, a session's msync or the assistant's token |
+| `POST /api/runs/{id}/interrupt` | optional `{"text"}`: interrupt and say |
+| `GET /runs/{id}/stream` | `tail=n`: only the last n events that exist now, then the new ones |
+| the assistant | reads: `queues` (each with its worker), `sessions`, `progress`, `milestone`, `run` (with its pending approvals), `out_of_queue`. It changes nothing itself: each change is a proposal the operator confirms. Proposals (`chat.ACTIONS`): the queue ones (`queue_pause`, `queue_resume`, `queue_requeue`, `queue_dequeue`, `queue_move`, `queue_add`, `queue_edit`), the session ones (`run_prompt`, `run_interrupt` with an optional prompt, `session_prompt` by milestone with an optional interrupt, `run_stop`, `run_auto_gate`, `run_approval`, `run_resume`), `ms_event`, `ms_status`, `sync_new`. Not publishing to main. A prompt in a proposal is at most 700 bytes (the proposals of an answer share one 1400-byte cell); a longer one is typed in the session's tab |
+| every page, the alert | a bar under the header (operator, 2026-12-05): the milestones that ask for the operator now, each with its kind (`stopped`: a failed item, stored; `waiting`: an open session that waits for an answer or an approval, read live), the time in KST and the reason. It is served with the page and polled every 10 s (`static/attn.js`); the tab's title carries the count. The board's card and the milestone page's head carry a badge |
+| milestone page, **Needs you** | above the work status: when, which queue and run, the reason (the item's outcome), and the last text the run's session wrote (its report, with what it asks), read from the stored events. **Queue again** puts the item back at the head of its queue; **Dismiss** clears the alert and changes nothing else |
+| `GET /api/attention` | `{"attention": [{mkey, kind, at, at_kst, reason, run, item, queue, label}]}` |
+| `POST /api/attention/{key}/clear` | the operator dismisses a milestone's alert; none open = 409. The operator's key or cookie only |
+| **Blocking** | a checkbox beside **Auto gate** in the milestone page's **Into queue** form (`blocking=on`), and in a queued item's settings on the milestone and queue pages (`POST /api/queue/{id}/edit`, `{"blocking": bool}`). Stored in `queue_item.blocking` (`on` or NULL). Queued items and the running one show a `blocking` badge |
+| milestone page, times | the tags carry their time in KST (operator, 2026-12-05): a stage's `landed` and `in progress` (the first `stage-landed` / `stage-started` event), the milestone's `opened`, `closed` and `landed` in the work status line and in Facts (the latest event of that kind), an operator item's `marked` or `open` (the author time of the commit that last changed its row in the work order, `git blame` at the snapshot's commit), and the History list |
 | `POST /api/scheduler` | `{"paused": bool, "queue": n}`; `queue` missing = 0 |
 | `GET /api/queue` | `{"queues": [status, ...]}`; queue 0's fields also at the top level (msync ping, older scripts) |
 
@@ -326,6 +356,7 @@ Worker (`~/.config/milestone-runner/worker-<queue>.env`, mode 0600, and the unit
 | `RUNNER_WORKER_NAME` | the host name | shown on the page |
 | `RUNNER_CKDBS_DIR` | `~/workspaces/ckdbs` | the ckdbs clone the worktrees are added to |
 | `RUNNER_ANTHROPIC_KEY_FILE` | `~/.config/milestone-runner/anthropic.key` | API billing on this host |
+| `RUNNER_ANTHROPIC_FALLBACK_KEY_FILE` | `~/.config/milestone-runner/anthropic-fallback.key` | optional second key, 0600 like the first. A session on API billing whose credit runs out (the CLI's `billing_error`) is closed and handed off to a new session on the next credential: main key -> fallback key -> the subscription. The old session cannot write its handoff without credit, so the new one asks it by resuming it on the new credential (`docs/session-handoff.md`'s resumed handoff) |
 | `RUNNER_MAX_TURNS`, `RUNNER_MAX_WALL_S` | 300, 14400 | limits per session. At the wall-clock limit a turn that is running is interrupted and the run stays, waiting for the operator; a session whose work already ended with its marker and that only waits (a run resumed from the run page, which no queue's flow stops) is closed instead, as `stopped` with its `finished: ...` outcome |
 | `RUNNER_COST_WARN_USD` | 30 | a session's cost past this, and past each multiple of it, is a warning in the run's events (the run page's issue list, the worker's log), read at a turn's end. It stops nothing and the session is not told (operator, 2026-12-02); `0` = no warning. `RUNNER_MAX_BUDGET_USD`, the name from when the figure ended a session, is still read when this one is not set |
 | `RUNNER_CLI_BUFFER_MB` | 64 | the largest single message read from the claude CLI, MiB. The SDK's default is 1, and the CLI's answer to an Edit carries the whole file: an edit of a file over 1 MiB ended the run (`unreadable output from the claude CLI`, 2026-12-02) |

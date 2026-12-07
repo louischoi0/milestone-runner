@@ -1,0 +1,99 @@
+{% extends "base.html" %}
+{% block title %}Repos · {{ project.name }}{% endblock %}
+{% block body %}
+<div class="page-head">
+  <h1>Repos <span class="muted">· {{ project.name }}</span></h1>
+  <p class="muted small">A project's main repository holds its milestones (the register and the work orders on <code>origin/{{ branch }}</code>); its sessions also use the sub repositories. A repository is named by its URL. A directory of it on this host is optional: with one, its skills are read from the files there; without one, from a fetch of the URL.</p>
+</div>
+
+<section class="panel" id="repos" data-skill-max="{{ skill_max }}">
+  <div class="panel-head"><h2>Repositories <span class="count">{{ repos|length }}</span></h2><span class="muted small" id="repos-msg" role="status" aria-live="polite"></span></div>
+  {% for r in repos %}
+  <article class="repo" data-id="{{ r.id }}" data-role="{{ r.role }}">
+    <div class="repo-head">
+      <span class="badge role-{{ r.role }}">{{ r.role }}</span>
+      <b class="repo-name">{{ r.name }}</b>
+      <span class="muted small">branch <code>{{ r.branch }}</code></span>
+      <span class="repo-act">
+        <button type="button" class="repo-scan" title="Read this repository's skills again">Rescan skills</button>
+        {% if r.role != 'main' %}<button type="button" class="repo-remove danger" title="Take this sub repository out of the project (the repository itself is not touched)">Remove</button>{% endif %}
+      </span>
+    </div>
+    <div class="repo-url">{% if r.web %}<a href="{{ r.web }}" rel="noopener noreferrer">{{ r.url }}</a>{% else %}<code>{{ r.url }}</code>{% endif %}</div>
+    <form class="repo-dir" autocomplete="off">
+      <label class="repo-dir-label" for="dir-{{ r.id }}">Directory on this host</label>
+      <input type="text" id="dir-{{ r.id }}" name="local_dir" value="{{ r.local_dir }}" maxlength="500" spellcheck="false" placeholder="none set: an absolute path, e.g. /home/you/workspaces/{{ r.name }}">
+      <button type="submit">Save</button>
+      {% if r.dir.set and not r.dir.ok %}<span class="repo-dir-note err">{{ r.dir.note }}</span>{% endif %}
+    </form>
+    <div class="skills">
+      <div class="skills-head"><h3>Skills <span class="count">{{ r.skills|length }}</span></h3>
+        <span class="muted small">{% if r.scan_error %}<span class="err">last read failed: {{ r.scan_error }}</span>{% elif r.scan_at %}read {{ r.scan_at }} KST{% else %}not read yet{% endif %}</span></div>
+      {% if r.skills %}
+      <ul class="skill-list">
+        {% for k in r.skills %}
+        <li class="skill{{ '' if k.enabled else ' off' }}" data-id="{{ k.id }}" data-source="{{ k.source }}">
+          <label class="check" title="On: the project's orchestration session is told of this skill and may use it"><input type="checkbox" class="skill-on"{{ ' checked' if k.enabled }}> <span class="skill-name">{{ k.name }}</span></label>
+          <span class="badge src">{{ 'repo' if k.source == 'repo' else 'added here' }}</span>{% if k.kind != 'skill' %}<span class="badge src">{{ k.kind }}</span>{% endif %}
+          <span class="skill-desc">{{ k.description }}</span>
+          <span class="skill-act">
+            <button type="button" class="skill-view" aria-expanded="false">View</button>
+            {% if k.source == 'manual' %}<button type="button" class="skill-edit">Edit</button><button type="button" class="skill-remove danger">Remove</button>{% endif %}
+          </span>
+          <div class="skill-body" hidden></div>
+        </li>
+        {% endfor %}
+      </ul>
+      {% else %}
+      <p class="muted small">No skill yet. A skill in the repository (<code>.claude/skills/&lt;name&gt;/SKILL.md</code>, <code>.claude/commands/&lt;name&gt;.md</code>) is registered when it is found; add another below.</p>
+      {% endif %}
+      <details class="skill-add">
+        <summary>Add a skill</summary>
+        <form class="skill-form" autocomplete="off">
+          <label>Name <input type="text" name="name" maxlength="63" required spellcheck="false" placeholder="e.g. plan-next-milestones"></label>
+          <label>Description <span class="muted">(what it does and when to use it: the orchestration session chooses by this line)</span>
+            <input type="text" name="description" maxlength="900" required></label>
+          <label>Text <span class="muted">(the instructions, Markdown)</span>
+            <textarea name="body" rows="8" maxlength="{{ skill_max }}" required></textarea></label>
+          <div class="form-end"><span class="muted small skill-form-msg" role="status"></span><button type="submit" class="primary">Add skill</button></div>
+        </form>
+      </details>
+    </div>
+  </article>
+  {% else %}
+  <p class="muted">This project has no repository.</p>
+  {% endfor %}
+  <details class="repo-add">
+    <summary>Add a sub repository</summary>
+    <form id="repo-add-form" class="skill-form" autocomplete="off">
+      <label>URL <input type="text" name="url" maxlength="500" required spellcheck="false" placeholder="https://github.com/owner/repo.git"></label>
+      <label>Branch <input type="text" name="branch" maxlength="63" spellcheck="false" placeholder="main"></label>
+      <label>Directory on this host <span class="muted">(optional)</span> <input type="text" name="local_dir" maxlength="500" spellcheck="false" placeholder="/home/you/workspaces/repo"></label>
+      <div class="form-end"><span class="muted small" id="repo-add-msg" role="status"></span><button type="submit" class="primary">Add repository</button></div>
+    </form>
+  </details>
+</section>
+
+<section class="panel" id="projects">
+  <div class="panel-head"><h2>Projects <span class="count">{{ project_rows|length }}</span></h2></div>
+  <ul class="proj-list">
+    {% for p in project_rows %}
+    <li data-key="{{ p.key }}"><span class="mid">{{ p.key }}</span> <span>{{ p.name }}</span>
+      {% if p.key == project.key %}<span class="badge qtag">shown now</span>{% endif %}</li>
+    {% endfor %}
+  </ul>
+  <details class="repo-add" id="new-project">
+    <summary>New project</summary>
+    <form id="project-form" class="skill-form" autocomplete="off">
+      <label>Key <span class="muted">(2 to 16 of a-z, 0-9 and -; it cannot be changed later)</span> <input type="text" name="key" maxlength="16" required spellcheck="false" pattern="[a-z][a-z0-9-]{1,15}"></label>
+      <label>Name <input type="text" name="name" maxlength="100"></label>
+      <label>Main repository URL <input type="text" name="url" maxlength="500" required spellcheck="false" placeholder="https://github.com/owner/repo.git"></label>
+      <label>Branch its milestones are read from <input type="text" name="branch" maxlength="63" spellcheck="false" value="dev"></label>
+      <label>Directory on this host <span class="muted">(optional)</span> <input type="text" name="local_dir" maxlength="500" spellcheck="false"></label>
+      <p class="muted small">The board reads <code>instructions/milestones.md</code> and the work orders it names on that branch, in the form the first project uses. A repository without them gives an empty board; its skills and its orchestration session work all the same.</p>
+      <div class="form-end"><span class="muted small" id="project-msg" role="status"></span><button type="submit" class="primary">Make project</button></div>
+    </form>
+  </details>
+</section>
+{% endblock %}
+{% block scripts %}<script src="/static/md.js" defer></script><script src="/static/repos.js" defer></script>{% endblock %}

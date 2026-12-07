@@ -285,7 +285,8 @@ def test_the_tools_read_main_and_a_proposal_is_recorded_not_done():
     from runner.assistant import make_tools
     api, proposals = FakeApi({"/api/assistant/read/queues": {"queues": []}, "/api/assistant/read/milestone/GB": {"milestone": "GB"}}), []
     tools = {t.name: t for t in make_tools(api, proposals)}
-    assert set(tools) == {"queues", "progress", "milestone", "run", "out_of_queue", "propose_action"}
+    assert set(tools) == {"queues", "sessions", "progress", "board", "milestone", "run", "out_of_queue", "project",
+                          "skill", "propose_action"}
     out = run(tools["queues"].handler({}))
     assert json.loads(out["content"][0]["text"]) == {"queues": []}
     assert json.loads(run(tools["milestone"].handler({"key": "gb"}))["content"][0]["text"]) == {"milestone": "GB"}

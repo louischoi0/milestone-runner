@@ -11,11 +11,17 @@ for it, and moves on when that run is finished:
 
 - the run wrote its end marker (`MILESTONE <id> closed` / `STAGE <id>
   landed`) -> the item is `done`, the session is stopped, the next starts;
-- the end marker says `stopped`, the run failed, or the operator stopped
-  it -> the item is `failed` / `stopped` and **that queue** pauses: its next
-  milestone does not start over a half-landed one (F3) until the operator
-  resumes it;
-- a run waiting for the operator (auto gate off) holds its queue's flow.
+- the end marker says `stopped`, or the run failed -> the item is `failed`
+  and its **milestone** is flagged as asking for the operator's word (the
+  store's `ms_attention`, the pages' alert). The queue goes on with its
+  next item: a milestone works in its own worktree, on its own branch
+  (operator, 2026-12-05);
+- the operator stopped the run -> the item is `stopped`; the queue goes on;
+- an item queued with `blocking` on keeps the rule from before that date:
+  when it ends `failed` or `stopped`, **that queue** pauses until the
+  operator resumes it;
+- a run waiting for the operator with its session open (auto gate off, an
+  approval) holds its queue's flow: a worker runs one session at a time.
 
 Two halves, so the flow can run in another process and on another host:
 
@@ -56,6 +62,12 @@ def now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def active_of(ex, mkey: str, project: Optional[str] = None):
+    """A milestone's active run. `project` is what a queue item or a run carries (None = the first
+    project): two projects may name a milestone alike."""
+    return ex.active_for(mkey, project) if project else ex.active_for(mkey)
+
+
 def queue_label(queue: int, labels: Optional[list] = None) -> str:
     if labels and 0 <= queue < len(labels) and labels[queue]:
         return labels[queue]
@@ -80,6 +92,7 @@ class Scheduler:
         self.on_pause = None    # called (queue, paused, by, detail) when this queue's pause changes
         self.presence: Optional[Callable[[], dict]] = None
         self.notify: Optional[Callable[[], None]] = None    # wakes the worker's flow
+        self.sites = None       # projects.Sites, set by the web app: a project's milestones are in its own tables
 
     # in-process flow (tests, a single-process setup)
 
@@ -116,31 +129,47 @@ class Scheduler:
         items = self.store.queue_items()
         return (max((i["position"] for i in items), default=0)) + 1
 
+    def _pstore(self, project: Optional[str] = None):
+        """The store of a queue item's project: where its milestone, its status and its alert are."""
+        return self.store if self.sites is None else self.sites.site_for(project).store
+
+    async def _answered(self, mkey: str, by: str, project: Optional[str] = None) -> None:
+        """The operator's answer to a milestone's alert (queued again, a status, a dismissal): the alert goes."""
+        try:
+            if await asyncio.to_thread(self._pstore(project).ms_attention_clear, mkey, by, now()):
+                log.info("the alert of %s is answered: %s", mkey, by)
+        except Exception:
+            log.exception("queue %s: the alert of %s was not cleared", self.queue, mkey)
+
     async def enqueue(self, *, mkey: str, mid: str, scope: str, auto_gate: bool, note: str,
-                      model: Optional[str] = None, billing: Optional[str] = None) -> dict:
+                      model: Optional[str] = None, billing: Optional[str] = None,
+                      blocking: bool = False, project: Optional[str] = None) -> dict:
         from .executor import check_model
         model = check_model(model)
         billing = self._check_billing(billing)
+        project = project or None           # the project's key; None = the first project
         async with self._enqueue_lock:
             # Across every queue: a milestone has one worktree on one host.
             for i in await asyncio.to_thread(self.store.queue_items, ("queued", "running")):
-                if i["mkey"] == mkey and i["scope"] == scope:
+                if i["mkey"] == mkey and i["scope"] == scope and (i.get("project") or None) == project:
                     raise ValueError(f"{mkey} ({scope}) is already {i['state']} in queue {i.get('queue', 0)} "
                                      f"(item {i['id']})")
             qid = max(int(time.time() * 1000), await asyncio.to_thread(self.store.max_id, "queue_item") + 1)
             item = {"id": qid, "mkey": mkey, "mid": mid, "scope": scope,
                     "auto_gate": auto_gate, "note": note, "added_at": now(),
-                    "position": await asyncio.to_thread(self._next_position), "queue": self.queue}
+                    "position": await asyncio.to_thread(self._next_position), "queue": self.queue,
+                    "blocking": bool(blocking), "project": project}
             await asyncio.to_thread(self.store.queue_insert, item)
             if model:
                 await asyncio.to_thread(self.store.queue_update, qid, model=model)
             if billing != "subscription":
                 await asyncio.to_thread(self.store.queue_update, qid, billing=billing)
             item["model"], item["billing"] = model, billing
+        await self._answered(mkey, "queued again", project)
         self.wake()
         return item
 
-    EDITABLE = ("model", "billing", "note", "auto_gate")
+    EDITABLE = ("model", "billing", "note", "auto_gate", "blocking")
 
     async def edit(self, qid: int, changes: dict) -> dict:
         """Changes the settings of a queued item (not a running or finished
@@ -159,8 +188,10 @@ class Scheduler:
             upd["note"] = note
         if "auto_gate" in changes:
             upd["auto_gate"] = bool(changes["auto_gate"])
+        if "blocking" in changes:
+            upd["blocking"] = bool(changes["blocking"])
         if not upd:
-            raise ValueError("nothing to change (model, billing, note, auto_gate)")
+            raise ValueError("nothing to change (model, billing, note, auto_gate, blocking)")
         async with self._lock:
             item = self._mine(await asyncio.to_thread(self.store.queue_item, qid))
             if item["state"] != "queued":
@@ -171,9 +202,12 @@ class Scheduler:
     async def move(self, qid: int, direction: int) -> None:
         async with self._lock:
             queued = await asyncio.to_thread(self.store.queue_items, ("queued",), self.queue)
-            idx = next((k for k, i in enumerate(queued) if i["id"] == qid), None)
-            if idx is None:
+            me = next((i for i in queued if i["id"] == qid), None)
+            if me is None:
                 raise KeyError("no queued item with that id")
+            # Among its own project's items, as the page shows them: another project's keep their places.
+            queued = [i for i in queued if (i.get("project") or None) == (me.get("project") or None)]
+            idx = next(k for k, i in enumerate(queued) if i["id"] == qid)
             j = idx + (-1 if direction < 0 else 1)
             if not 0 <= j < len(queued):
                 return
@@ -191,9 +225,9 @@ class Scheduler:
 
     async def take_out(self, qid: int, state: str, outcome: str) -> Optional[dict]:
         """Ends an item for a status the operator set on its milestone (the milestone page): a queued one or
-        the running one, as `done` (the operator closed the milestone) or `removed`. Unlike a run that stopped
-        or failed, this does not pause the queue: it is the operator's act, and the next item starts. The
-        caller stops the running item's run. Returns the item as it was; None when it had already ended."""
+        the running one, as `done` (the operator closed the milestone) or `removed`. It never pauses the queue,
+        blocking or not: it is the operator's act, and the next item starts. The caller stops the running
+        item's run. Returns the item as it was; None when it had already ended."""
         if state not in ("done", "removed"):
             raise ValueError("an item is taken out done or removed")
         async with self._lock:
@@ -221,6 +255,7 @@ class Scheduler:
             await asyncio.to_thread(self.store.queue_update, qid, state="queued", position=pos,
                                     resume_of=item["run_id"], resume_mode="handoff" if item["run_id"] else None,
                                     ended_at=None, outcome=None)
+        await self._answered(item["mkey"], "queued again", item.get("project"))
         self.wake()
 
     async def set_paused(self, paused: bool) -> None:
@@ -228,8 +263,8 @@ class Scheduler:
         self.wake()
 
     def pause_info(self, items: list[dict]) -> Optional[dict]:
-        """When and why the scheduler is paused. A failed or stopped item
-        pauses it in the same step that ends the item, so the item that
+        """When and why the scheduler is paused. A blocking item that failed or was
+        stopped pauses it in the same step that ends the item, so the item that
         ended at the pause's own timestamp is its cause (older rows: within
         a few seconds); with none, the operator paused it."""
         row = self.store.scheduler_row(self.queue)
@@ -297,15 +332,16 @@ class Scheduler:
             if head is None:
                 self.waiting_on = None
                 return {}
-            busy = self.ex.active_for(head["mkey"])
+            busy = active_of(self.ex, head["mkey"], head.get("project"))
             if busy is not None:
                 where = getattr(busy, "queue", self.queue)
                 self.waiting_on = (f"{head['mkey']} has an active Go ahead run ({busy.id}"
                                    + (f", on queue {where}" if where != self.queue else "") + "); waiting for it")
                 return {"waiting": self.waiting_on}
             self.waiting_on = None
-            snap = await asyncio.to_thread(self.store.latest)
-            m = snap and await asyncio.to_thread(self.store.milestone, snap["id"], head["mkey"])
+            pstore = self._pstore(head.get("project"))
+            snap = await asyncio.to_thread(pstore.latest)
+            m = snap and await asyncio.to_thread(pstore.milestone, snap["id"], head["mkey"])
             resume = None
             if head.get("resume_of"):
                 resume = await asyncio.to_thread(self.store.run, head["resume_of"])
@@ -313,9 +349,13 @@ class Scheduler:
             await asyncio.to_thread(self.store.queue_update, head["id"], state="running", run_id=None,
                                     started_at=t, outcome=None)
             head = {**head, "state": "running", "run_id": None, "started_at": t, "outcome": None}
+            repo = None
+            if self.sites is not None and not self.sites.legacy:
+                repo = await asyncio.to_thread(self.sites.describe, self.sites.site_for(head.get("project")).key)
             return {"item": head,
                     "milestone": m and {"mid": m["mid"], "order_path": m["order_path"]},
-                    "resume": resume and {"id": resume["id"], "session_id": resume.get("session_id")}}
+                    "resume": resume and {"id": resume["id"], "session_id": resume.get("session_id")},
+                    **({"repo": repo} if repo else {})}
 
     async def item_update(self, qid: int, **f) -> None:
         """The flow's changes to its own running item: the run it started,
@@ -330,17 +370,32 @@ class Scheduler:
             await asyncio.to_thread(self.store.queue_update, qid, **f)
 
     async def finish(self, qid: int, state: str, outcome: str, pause: bool) -> None:
+        """Ends the running item. `pause` is the flow's word that the item did not end well (failed, or stopped
+        before its marker). What follows is decided here, in the main process:
+
+        - `failed`: the milestone asks for the operator's word. That is recorded on the milestone alone
+          (`ms_attention`: the pages' alert), with the item's outcome as the reason.
+        - the queue pauses only when the item was queued with `blocking` on; otherwise its next item starts."""
         if state not in ("done", "failed", "stopped"):
             raise ValueError("an item ends done, failed or stopped")
         async with self._lock:
             item = self._mine(await asyncio.to_thread(self.store.queue_item, qid))
             if item["state"] != "running":
                 return                      # already ended (a repeated call after a lost answer)
+            pause = bool(pause) and bool(item.get("blocking"))
             t = now()       # one timestamp: the pause names the item that caused it (pause_info)
             await asyncio.to_thread(self.store.queue_update, qid, state=state, ended_at=t, outcome=outcome)
             if pause:       # this queue only: the other queues go on
                 await asyncio.to_thread(self.store.scheduler_set, True, t, self.queue)
-        log.info("queue %s item %s %s: %s", self.queue, qid, state, outcome)
+            if state == "failed":
+                try:
+                    await asyncio.to_thread(self._pstore(item.get("project")).ms_attention_put, {
+                        "mkey": item["mkey"], "at": t, "state": state, "run_id": item.get("run_id"),
+                        "item": qid, "queue": self.queue, "reason": outcome or ""})
+                except Exception:       # the item has ended all the same: its outcome says why
+                    log.exception("queue %s: the alert of %s was not recorded", self.queue, item.get("mkey"))
+        log.info("queue %s item %s %s%s: %s", self.queue, qid, state,
+                 " (blocking: the queue pauses)" if pause else "", outcome)
         if pause and self.on_pause:
             self.on_pause(self.queue, True, "auto", f"item {qid} ({item.get('mkey')}) {state}: {outcome}")
 
@@ -406,6 +461,10 @@ class QueueSet:
 
     async def take_out(self, qid: int, state: str, outcome: str) -> Optional[dict]:
         return await (await self._of(qid)).take_out(qid, state, outcome)
+
+    async def answered(self, mkey: str, by: str, project: Optional[str] = None) -> None:
+        """The operator answered a milestone's alert outside a queue operation (a status, a dismissal)."""
+        await self.schedulers[0]._answered(mkey, by, project)
 
     async def requeue(self, qid: int) -> None:
         try:
@@ -491,12 +550,15 @@ class QueueLoop:
                 handoff_row = r         # back in the queue: hand off to a new session
             else:
                 resume_row = r          # a lost run: its own session goes on
+        # A project's item carries where its repositories are (the first project's needs nothing: the
+        # worker's own configured clone).
+        where = {"repo": got["repo"]} if got.get("repo") and not got["repo"].get("first") else {}
         try:
             run = await self.ex.start(mkey=item["mkey"], mid=m["mid"], sid=item["scope"],
                                       order_path=m["order_path"], note=item.get("note") or "",
                                       resume_of=resume_row, handoff_of=handoff_row,
                                       auto_gate=bool(item["auto_gate"]),
-                                      model=item.get("model"), billing=item.get("billing"))
+                                      model=item.get("model"), billing=item.get("billing"), **where)
         except Exception as e:
             await self.backend.finish(item["id"], "failed", f"could not start: {e}", True)
             return
@@ -507,7 +569,7 @@ class QueueLoop:
         if run is None and not item.get("run_id"):
             # Claimed, and the run id never got recorded (the call was lost
             # after the start): the milestone's active run is that run.
-            run = self.ex.active_for(item["mkey"])
+            run = active_of(self.ex, item["mkey"], item.get("project"))
             if run is not None:
                 await self.backend.item_update(item["id"], run_id=run.id)
         while run is not None and getattr(run, "rotation", None):

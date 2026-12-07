@@ -81,6 +81,8 @@ def call(method: str, path: str, body=None, timeout: float = 5.0):
     data = None if body is None else json.dumps(body).encode()
     token = os.environ.get("RUNNER_MSYNC_TOKEN")
     auth = {"X-Msync-Token": token} if token else {"X-API-Key": key_from_env()}
+    if os.environ.get("RUNNER_PROJECT"):        # a session of a project other than the first names it
+        auth["X-Runner-Project"] = os.environ["RUNNER_PROJECT"]
     req = urllib.request.Request(url, data=data, method=method,
                                  headers={**auth, "Content-Type": "application/json",
                                           "Accept": "application/json"})

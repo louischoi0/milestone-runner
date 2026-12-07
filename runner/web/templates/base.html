@@ -10,33 +10,57 @@
 <body>
 <header class="top">
   <a class="brand" href="/"><img src="/static/logo.svg" alt="" width="24" height="24">Milestone runner</a>
+  {% if projects is defined and projects_on %}
+  <label class="proj-pick" title="The project these pages work on. One setting for the whole runner: it changes for every open page.">
+    <span class="proj-pick-label">Project</span>
+    <select id="project-pick" aria-label="Project" data-current="{{ project.key }}">
+      {% for p in projects %}<option value="{{ p.key }}"{{ ' selected' if p.key == project.key }}>{{ p.name }}</option>{% endfor %}
+      <option value="+">+ New project…</option>
+    </select>
+  </label>
+  {% endif %}
   <nav>
     <a href="/" class="{{ 'on' if request.url.path == '/' }}">Board</a>
     <a href="/issues" class="{{ 'on' if request.url.path.startswith('/issues') }}">Issues</a>
     <a href="/queue" class="{{ 'on' if request.url.path.startswith('/queue') }}">Queue</a>
     <a href="/runs" class="{{ 'on' if request.url.path.startswith('/runs') }}">Runs</a>
+    {% if projects is defined and projects_on %}<a href="/repos" class="{{ 'on' if request.url.path.startswith('/repos') }}">Repos</a>{% endif %}
     {% set head = (sync.last_commit if sync and sync.last_commit else (snap.commit if snap else None)) %}
     {% if head %}<a id="sync-commit" class="sync-commit" href="{{ github }}/commit/{{ head }}" title="Last synced commit on origin/{{ branch }}"><code>{{ head|short }}</code></a>{% endif %}
     {% if sync is not none %}<button type="button" id="sync-btn" class="sync-btn" title="Check origin/{{ branch }} for newly registered milestones (add only)" aria-label="Check for new milestones"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 0 0-14.9-3M4 5v4h4"/><path d="M4 13a8 8 0 0 0 14.9 3M20 19v-4h-4"/></svg></button><span id="sync-msg" class="sync-msg" role="status" aria-live="polite"></span>{% endif %}
-    {% if sync is not none %}<button type="button" id="publish-btn" class="sync-btn" title="Choose what to merge into origin/main (dev, milestone branches), with an optional tag, and push" aria-label="Publish to main"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="12" r="2"/><path d="M6 7v10M8 5c6 0 10 2 10 5"/></svg></button>{% endif %}
+    {% if sync is not none and (publishable is not defined or publishable) %}<button type="button" id="publish-btn" class="sync-btn" title="Publish" aria-label="Publish to main"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="12" r="2"/><path d="M6 7v10M8 5c6 0 10 2 10 5"/></svg></button>{% endif %}
     <form method="post" action="/logout" class="logout"><button type="submit" class="sync-btn" title="Sign out" aria-label="Sign out"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><path d="M16 17l5-5-5-5"/><path d="M21 12H9"/></svg></button></form>
   </nav>
 </header>
 {% if sync and sync.last_error %}
 <div class="banner err">Sync failed: {{ sync.last_error }}</div>
 {% endif %}
+{% if attention is defined %}
+<div class="attn" id="attn" role="alert" aria-live="assertive" data-project="{{ project.key if project is defined else '' }}"{% if not attention %} hidden{% endif %}>
+  <b class="attn-head" id="attn-head">{{ attention|length }} milestone{{ 's' if attention|length != 1 }} need{{ 's' if attention|length == 1 }} you</b>
+  <ul class="attn-list" id="attn-list">
+    {% for a in attention %}
+    <li data-key="{{ a.mkey }}" data-kind="{{ a.kind }}" data-project="{{ a.project or '' }}">
+      {% if a.project and project is defined and a.project != project.key %}<span class="badge src">{{ a.project_name }}</span>{% endif %}
+      <a class="mid" href="/m/{{ a.mkey }}#needs-you">{{ a.mkey }}</a>
+      <span class="pill {{ 'q-failed' if a.kind == 'stopped' else 'st-open' }}">{{ 'stopped, asks for you' if a.kind == 'stopped' else 'session waiting' }}</span>
+      {% if a.at_kst %}<time class="tag-at">{{ a.at_kst }} KST</time>{% endif %}
+      <span class="attn-why">{{ a.reason[:220] }}</span>
+      {% if a.kind == 'waiting' %}<a href="/?s={{ a.mkey|urlencode }}#chat">Answer →</a>{% endif %}
+    </li>
+    {% endfor %}
+  </ul>
+</div>
+{% endif %}
 {% if sync is not none %}<dialog id="publish-dlg" class="publish-dlg" data-github="{{ github }}">
-  <h2>main에 병합할 항목 선택</h2>
-  <div id="publish-body" class="publish-body" role="status" aria-live="polite">확인 중…</div>
+  <h2>Publish to main</h2>
+  <div id="publish-body" class="publish-body" role="status" aria-live="polite"></div>
   <div id="publish-pick" class="publish-pick" hidden></div>
-  <fieldset id="publish-hooks" class="publish-hooks" hidden>
-    <legend>Hook · main 푸시와 함께</legend>
-    <label class="hook-row"><span>태그</span><input type="text" id="publish-tag" maxlength="64" autocomplete="off" spellcheck="false" placeholder="비워 두면 태그 없음"></label>
-    <label class="hook-row"><span>태그 메시지</span><input type="text" id="publish-tag-msg" maxlength="400" autocomplete="off" placeholder="비워 두면 태그 이름과 병합한 브랜치 이름"></label>
-    <p id="publish-tag-hint" class="muted small">태그를 적으면 병합된 main에 주석 태그를 만들고, main과 그 태그를 한 번에 푸시합니다 (git push --atomic). 둘 중 하나만 올라가는 일은 없습니다.</p>
-  </fieldset>
+  <div id="publish-hooks" class="publish-hooks" hidden>
+    <div class="hook-row"><label for="publish-tag">Tag</label><input type="text" id="publish-tag" maxlength="64" autocomplete="off" spellcheck="false"><button type="button" id="publish-tag-next" class="tag-next" title="Next patch version" disabled>z+1</button></div>
+    <div class="hook-row" id="publish-tag-msg-row" hidden><label for="publish-tag-msg">Message</label><input type="text" id="publish-tag-msg" maxlength="400" autocomplete="off"></div>
+  </div>
   <pre id="publish-log" class="publish-log" hidden></pre>
-  <p id="publish-note" class="muted small">Confirm을 누르면 Claude 세션이 고른 항목을 창에 보인 커밋 그대로 main에 병합하고 origin/main에 푸시합니다 (rule-dev-branch 8). 브랜치는 통째로 병합됩니다: 고른 항목이 담고 있는 다른 항목은 함께 들어갑니다. 푸시는 되돌리기 어렵습니다.</p>
   <div class="publish-actions"><span id="publish-count" class="muted small"></span><button type="button" id="publish-cancel">Cancel</button><button type="button" id="publish-go" class="primary" disabled>Confirm</button></div>
 </dialog>{% endif %}
 <main>
@@ -51,6 +75,8 @@
   <span>store: kdbs v3.5.2</span>
 </footer>
 {% if snap %}<script src="/static/app.js" defer></script>{% endif %}
+{% if attention is defined %}<script src="/static/attn.js" defer></script>{% endif %}
+{% if projects is defined and projects_on %}<script src="/static/project.js" defer></script>{% endif %}
 {% block scripts %}{% endblock %}
 {% if sync is not none %}<script src="/static/sync.js" defer></script><script src="/static/publish.js" defer></script>{% endif %}
 </body>

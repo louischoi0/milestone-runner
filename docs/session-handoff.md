@@ -151,7 +151,7 @@ What is not cut, and what is:
 | the session's last turn has text but no closing line | that text (200 characters or more) is the handoff |
 | the session writes nothing, or not in time | the session is closed; the next run resumes the old session once, read only, and asks for the handoff (at most 15 turns; no cost limit, as for every session); a background command of the old session has ended with it |
 | that fails too | the next session is told to rebuild the state from the order's Stage log, the branch's commits, the worktree and the msync history |
-| the next run cannot start (the worktree, the billing key) | the old run ends `failed` with the reason; its queue item fails and that queue pauses, as for any run that could not start |
+| the next run cannot start (the worktree, the billing key) | the old run ends `failed` with the reason; its queue item fails and its milestone is flagged for the operator, as for any run that could not start (the queue pauses only for a blocking item) |
 
 While the handoff is being written the work's markers are not read from the
 session's text: a handoff says "STAGE ZZ-S1 landed" as an account, not as an

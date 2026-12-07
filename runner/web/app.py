@@ -23,14 +23,16 @@ from fastapi.templating import Jinja2Templates
 
 from ..config import Config
 from ..parser import NOT_CLOSED, STATUSES
-from ..store import Store, StoreError, escape
+from ..store import Store, StoreError, escape, mask_secrets
 from ..sync import Syncer
-from ..executor import ACTIVE_STATES, ALL_STAGES, MODEL_ALIASES, Executor, check_model
+from ..executor import ACTIVE_STATES, ALL_STAGES, MAX_AUTO_CONTINUES, MODEL_ALIASES, Executor, check_model
 from ..scheduler import QueueSet, Scheduler, queue_label
 from ..hub import Refused
 from .. import chat, wire
 from ..overview import overview as overview_of
 from ..msstate import EventError, MsState
+from .. import projects as projects_mod
+from ..projects import ExecScope, Scoped, Sites
 from .publish import Publisher
 from .worksum import WorkSummarizer
 
@@ -45,6 +47,7 @@ CSP = ("default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self';
 _EPOCH = datetime.min.replace(tzinfo=timezone.utc)
 ISSUE_TYPES = ("gap", "item", "parse", "store", "review", "gate")
 QUEUE_LEFT_FIRST = 2  # newest items per group of "Out of the queue" shown first on the board
+MEMO_MAX_BYTES = 3100  # a memo's stored form (UTF-8, escaped) fits its 3200-byte cell
 QUEUE_LEFT_PAGE = 5   # items per page once "Show more" is pressed (loaded in place; /queue lists all)
 CLOSED_GROUPS = ("closed", "closed-narrow", "closed-paper", "abandoned")
 
@@ -92,9 +95,24 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
     templates.env.filters["kst"] = kst
     templates.env.globals.update(github=cfg.github_web, branch=cfg.branch, model_aliases=MODEL_ALIASES,
                                  default_model=default_model())
-    ms = MsState(store)
+    # Projects (runner/projects.py). From here on `store` and `ms` are the scoped project's: the one the
+    # operator chose in the header, or the one the request names. `root_store` is the whole store.
+    sites = Sites(cfg, store, syncer, ms_class=MsState)
+    app.state.sites = sites
+    root_store = store
+    store = Scoped(sites, "store")
+    ms = Scoped(sites, "ms")
+
+    def syn():
+        """The scoped project's syncer; None when it has none."""
+        return sites.site().syncer
+
     if executor is not None:
         executor.ms = ms
+        if hasattr(executor, "sites"):
+            executor.sites = sites
+    for s_ in getattr(scheduler, "schedulers", None) or ([scheduler] if isinstance(scheduler, Scheduler) else []):
+        s_.sites = sites
     # With worker processes the executor is the hub (hub.py): it starts no
     # session itself, and the queues' flows run in the workers.
     is_hub = hasattr(executor, "poll")
@@ -102,18 +120,32 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
         scheduler = QueueSet([scheduler])
     n_queues = len(scheduler) if isinstance(scheduler, QueueSet) else (len(executor.links) if is_hub else 1)
     labels = [queue_label(q, list(cfg.queue_labels)) for q in range(n_queues)]
+    if executor is not None and not sites.legacy:
+        executor = ExecScope(executor, sites)       # the pages see the scoped project's runs
 
     def scheds() -> Optional[list]:
-        """Every queue's status, queue 0 first (None without a scheduler)."""
+        """Every queue's status, queue 0 first (None without a scheduler). A queue and its worker serve
+        every project: the items shown are the scoped project's, and `others` says what else the queue
+        holds (another project's running or queued items), so a busy queue is not read as free."""
         if scheduler is None:
             return None
         st = scheduler.status()
         qs = st["queues"] if "queues" in st else [st]
+        stamp = None if sites.legacy else sites.stamp()
+        mine = lambda i: sites.legacy or (i.get("project") or None) == stamp
         for n, s in enumerate(qs):
             s.setdefault("queue", n)
             s.setdefault("label", labels[n] if n < len(labels) else queue_label(n))
             s.setdefault("worker", None)
             s.setdefault("pause", None)
+            cur, queued = s.get("current"), s.get("queued") or []
+            s["others"] = [{"project": sites.site_for(i.get("project")).key, "mkey": i["mkey"], "state": i["state"]}
+                           for i in ([cur] if cur else []) + list(queued) if not mine(i)]
+            if s["others"]:
+                s["current"] = cur if cur and mine(cur) else None
+                s["queued"] = [i for i in queued if mine(i)]
+            if not sites.legacy:
+                s["history"] = [i for i in s.get("history") or [] if mine(i)]
         return qs
 
     def queue_choices(qs: Optional[list] = None) -> list:
@@ -246,6 +278,7 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
                 resp = await call_next(request)
         elif path.startswith("/api/assistant/"):
             if assistant_ok(request):
+                sites.enter(request.headers.get("x-runner-project"))
                 resp = await call_next(request)
             else:
                 resp = JSONResponse({"error": "missing or wrong assistant token"}, status_code=401)
@@ -256,6 +289,8 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
             else:
                 resp = RedirectResponse("/login", status_code=303)
         else:
+            # The project this request works on: the one it names (a session's msync), else the operator's.
+            sites.enter(request.headers.get("x-runner-project"))
             resp = await call_next(request)
         h = resp.headers
         h["Content-Security-Policy"] = CSP
@@ -321,10 +356,123 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
         except StoreError:
             return {}
 
+    def project_ctx() -> dict:
+        """What every page shows of the projects: the header's choice, and the scoped project's repository
+        for the pages' links."""
+        key = sites.key()
+        site = sites.site()
+        out = {"project": {"key": key, "name": site.name, "first": site.first},
+               "projects": [{"key": s_.key, "name": s_.name} for s_ in sites.sites.values()],
+               "projects_on": not sites.legacy, "publishable": site.first}
+        try:
+            main = sites.main_repo(key)
+        except StoreError:
+            main = None
+        if main is not None and not site.first:
+            out["github"] = projects_mod.web_url(main["url"]) or ""
+            out["branch"] = main["branch"]
+        return out
+
     def page(request: Request, name: str, ctx: dict, status_code: int = 200):
-        st = syncer.state if syncer else None
-        ctx = {"sync": st, **ctx}
+        s_ = syn()
+        st = s_.state if s_ else None
+        ctx = {"sync": st, "attention": attention_list(), **project_ctx(), **ctx}
         return templates.TemplateResponse(request, name, ctx, status_code=status_code)
+
+    # -- milestones that ask for the operator: the alert on every page ---------
+    # Two kinds. `stopped`: a queue item ended failed (its session wrote the `stopped` marker, or its run
+    # failed); kept in the store on the milestone (ms_attention) until the operator answers it, while the
+    # queue goes on with its next item. `waiting`: a session that is open now and waits for an answer or an
+    # approval; read live, it goes when the session goes on.
+
+    def attention_list() -> list[dict]:
+        out: list[dict] = []
+        try:
+            rows = store.ms_attentions()
+        except Exception:               # an alert that cannot be read must not take a page down
+            log.exception("the alerts could not be read")
+            rows = []
+        for a in rows:
+            q = a.get("queue") or 0
+            out.append({"mkey": a["mkey"], "kind": "stopped", "at": a["at"].isoformat(), "at_kst": kst(a["at"]),
+                        "reason": a.get("reason") or "", "run": a.get("run_id"), "item": a.get("item"),
+                        "queue": q, "label": labels[q] if 0 <= q < len(labels) else str(q)})
+        flagged = {a["mkey"] for a in out}
+        for r in (executor.active_runs() if executor else []):
+            if r.mkey in flagged:
+                continue
+            pend = pending_of(r)
+            idle = (r.state in ("idle", "interrupted") and not getattr(r, "finished_marker", None)
+                    and (not getattr(r, "auto_gate", False)
+                         or (getattr(r, "auto_continues", 0) or 0) >= MAX_AUTO_CONTINUES))
+            if not (pend or r.state == "waiting" or idle):
+                continue
+            q = getattr(r, "queue", 0) or 0
+            why = (f"{len(pend)} tool call{'s' if len(pend) != 1 else ''} held for your approval" if pend
+                   else (getattr(r, "outcome", None) or "the session waits for your answer"))
+            out.append({"mkey": r.mkey, "kind": "waiting", "at": None, "at_kst": "", "reason": why, "run": r.id,
+                        "item": None, "queue": q, "label": labels[q] if 0 <= q < len(labels) else str(q)})
+        here = sites.key()
+        for a in out:
+            a["project"], a["project_name"] = here, sites.site().name
+        # Every other project's stored alerts too: the bar is the runner's, and an alert must not hide behind
+        # the header's choice. Each carries its project; following it switches the header to that project.
+        for key, site in list(sites.sites.items()):
+            if key == here:
+                continue
+            try:
+                rows = site.store.ms_attentions()
+            except Exception:
+                log.exception("the alerts of project %s could not be read", key)
+                continue
+            for a in rows:
+                q = a.get("queue") or 0
+                out.append({"mkey": a["mkey"], "kind": "stopped", "at": a["at"].isoformat(), "at_kst": kst(a["at"]),
+                            "reason": a.get("reason") or "", "run": a.get("run_id"), "item": a.get("item"),
+                            "queue": q, "label": labels[q] if 0 <= q < len(labels) else str(q),
+                            "project": key, "project_name": site.name})
+        return out
+
+    @app.get("/api/attention")
+    def api_attention():
+        return {"attention": attention_list()}
+
+    @app.post("/api/attention/{key}/clear")
+    async def api_attention_clear(key: str):
+        """The operator dismisses a milestone's alert: nothing else changes (its item stays out of the queue)."""
+        key = key.strip().upper()
+        gone = await asyncio.to_thread(store.ms_attention_clear, key, "dismissed by the operator",
+                                       datetime.now(timezone.utc))
+        if not gone:
+            raise HTTPException(409, f"{key} has no open alert")
+        log.info("the alert of %s is dismissed by the operator", key)
+        return {"ok": True}
+
+    _report_cache: dict[int, str] = {}
+
+    def last_report(run_id: Optional[int]) -> str:
+        """The last thing a run's session wrote to the operator (its report, with what it asks), from the
+        stored events; cached once the run has ended."""
+        if not run_id:
+            return ""
+        if run_id in _report_cache:
+            return _report_cache[run_id]
+        try:
+            top = store.max_event_seq(run_id)
+            evs = [json.loads(b) for b in store.events(run_id, after_seq=max(-1, top - 120))]
+            row = store.run(run_id)
+        except Exception:
+            log.exception("the report of run %s could not be read", run_id)
+            return ""
+        text = next((str(e.get("text") or "") for e in reversed(evs)
+                     if e.get("kind") == "text" and not e.get("sub") and not e.get("first")
+                     and not e.get("heartbeat") and str(e.get("text") or "").strip()), "")
+        text = text[:12000]
+        if row and row.get("ended_at") is not None:
+            if len(_report_cache) > 64:
+                _report_cache.clear()
+            _report_cache[run_id] = text
+        return text
 
     @app.exception_handler(HTTPException)
     async def http_error(request: Request, exc: HTTPException):
@@ -463,6 +611,7 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
             "active": act, "scheds": qs, "sched_runs": sched_runs, "qtag": qtag, "live_keys": live_keys,
             "titles": titles, "ext_sessions": ext,
             "left": left, "progress": progress_lines(ms, qs, act),
+            "flagged": {a["mkey"]: a["kind"] for a in attention_list() if a["project"] == sites.key()},
             "chat_models": chat.MODELS, "chat_default": chat.DEFAULT_MODEL,
         })
 
@@ -473,7 +622,7 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
     def order_overview(commit: str, path: Optional[str]) -> Optional[dict]:
         """The order's own account of the milestone, read from the mirror at
         the snapshot's commit (cached per commit and path)."""
-        mirror = getattr(syncer, "mirror", None)
+        mirror = getattr(syn(), "mirror", None)
         if not path or mirror is None:
             return None
         k = (commit, path)
@@ -487,8 +636,27 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
                 _ov_cache[k] = None
         return _ov_cache[k]
 
+    _lt_cache: dict[tuple[str, str], dict] = {}
+
+    def line_times(commit: str, path: Optional[str]) -> dict:
+        """Line number -> when that line of the file was last changed (git blame at the snapshot's commit),
+        cached per commit and path. {} when it cannot be read."""
+        mirror = getattr(syn(), "mirror", None)
+        if not path or mirror is None or not hasattr(mirror, "line_times"):
+            return {}
+        k = (commit, path)
+        if k not in _lt_cache:
+            if len(_lt_cache) > 256:
+                _lt_cache.clear()
+            try:
+                _lt_cache[k] = mirror.line_times(commit, path)
+            except Exception:
+                log.exception("line times of %s failed", path)
+                _lt_cache[k] = {}
+        return _lt_cache[k]
+
     def work_view(key: str, snap: dict, m: dict) -> dict:
-        mirror = getattr(syncer, "mirror", None)
+        mirror = getattr(syn(), "mirror", None)
         if mirror is None or not m.get("order_path"):
             return {"entries": [], "waiting": 0, "failed": 0, "counts": []}
         try:
@@ -529,7 +697,23 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
         nxt = next((s for s in stages if s["planned"] and not s["landed"]), None)
         active = executor.active_for(key) if executor else None
         queued = [i for i in store.queue_items(("queued", "running")) if i["mkey"] == key] if scheduler else []
+        # The times beside the tags (KST on the page): a stage's landed and started, the milestone's opened,
+        # landed and closed are the store's records; an item's is its row's last change in the work order.
+        try:
+            stamps = store.ms_stamps(key)
+        except Exception:
+            log.exception("the step times of %s could not be read", key)
+            stamps = {"opened": None, "landed": None, "closed": None, "stages": {}}
+        for st_ in stages:
+            t = stamps["stages"].get(st_["sid"]) or {}
+            st_["landed_at"], st_["started_at"] = t.get("landed"), t.get("started")
+        times = line_times(snap["commit"], m.get("order_path"))
+        for it in items:
+            it["at"] = times.get(it.get("line"))
+        alert = next((a for a in attention_list() if a["mkey"] == key), None)
         return page(request, "milestone.html", {
+            "stamps": stamps, "alert": alert,
+            "alert_report": last_report(alert["run"]) if alert and alert["kind"] == "stopped" else "",
             "work": work_view(key, snap, m),
             "snap": snap, "m": m, "stages": stages, "items": items,
             "problems": [i for i in issues if i["type"] == "parse"], "gaps": gaps,
@@ -538,6 +722,7 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
             "queued": queued, "can_queue": scheduler is not None, "queues": queue_choices(),
             "statuses": STATUSES, "leaves_queue": LEAVES_QUEUE,
             "api_billing": bool(executor and executor.apikey and executor.apikey.status()["available"]),
+            "memo": store.ms_memo(key),
         })
 
     # -- W4 issues ---------------------------------------------------------
@@ -611,7 +796,8 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
             raise HTTPException(409, "this process has no scheduler")
         return scheduler
 
-    async def enqueue_job(key: str, sid: str, note: str, auto_gate: bool, model: str, billing: str, qn: int) -> None:
+    async def enqueue_job(key: str, sid: str, note: str, auto_gate: bool, model: str, billing: str, qn: int,
+                          blocking: bool = False) -> None:
         """Queues a milestone's work; HTTPException says why not."""
         sc = need_scheduler()
         snap = snapshot()
@@ -626,8 +812,9 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
         except ValueError as e:
             raise HTTPException(400, str(e))
         try:
-            await sc.enqueue(queue=qn, mkey=key, mid=m["mid"], scope=sid, auto_gate=auto_gate,
-                             note=note, model=model, billing=billing)
+            await sc.enqueue(**({"project": sites.stamp()} if not sites.legacy and sites.stamp() else {}),
+                             queue=qn, mkey=key, mid=m["mid"], scope=sid, auto_gate=auto_gate,
+                             note=note, model=model, billing=billing, blocking=blocking)
         except ValueError as e:
             raise HTTPException(409 if "already" in str(e) else 400, str(e))
 
@@ -635,10 +822,12 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
     async def into_queue(key: str, sid: str = Form(..., max_length=32), note: str = Form("", max_length=4000),
                          auto_gate: str = Form("off"), model: str = Form("", max_length=64),
                          billing: str = Form("subscription", max_length=16),
-                         queue: str = Form("0", max_length=4)):
+                         queue: str = Form("0", max_length=4), blocking: str = Form("off")):
+        """`blocking` (off unless the form says on): the queue pauses when this item ends asking for the
+        operator, instead of going on with its next item."""
         need_scheduler()
         qn = parse_queue(queue)
-        await enqueue_job(key, sid, note, auto_gate == "on", model, billing, qn)
+        await enqueue_job(key, sid, note, auto_gate == "on", model, billing, qn, blocking == "on")
         return RedirectResponse(f"/queue#queue-{qn}", status_code=303)
 
     @app.get("/queue", response_class=HTMLResponse)
@@ -761,7 +950,7 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
 
     @app.post("/api/queue/{qid}/edit")
     async def api_queue_edit(qid: int, body: dict = Body(...)):
-        """Change a queued item's model, billing, note or auto gate in place."""
+        """Change a queued item's model, billing, note, auto gate or blocking in place."""
         try:
             item = await need_scheduler().edit(qid, {k: v for k, v in body.items() if k in Scheduler.EDITABLE})
         except KeyError as e:
@@ -817,22 +1006,27 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
             for e in tail if e is not fail]}
 
     @app.get("/runs/{run_id}/stream")
-    async def run_stream(request: Request, run_id: int, after: int = -1):
+    async def run_stream(request: Request, run_id: int, after: int = -1, tail: int = 0):
+        """A run's events as they arrive. `tail` > 0: only the last `tail` events that exist now, then the
+        new ones (the board's prompt box shows a session's latest lines, not its whole history)."""
         r = await asyncio.to_thread(run_row, run_id)
         lv = live(run_id)
 
         async def gen():
             yield ": open\n\n"
             if lv is None:
-                for body in await asyncio.to_thread(store.events, run_id, after):
+                bodies = await asyncio.to_thread(store.events, run_id, after)
+                for body in (bodies[-tail:] if tail > 0 else bodies):
                     yield f"data: {body}\n\n"
                 yield "event: end\ndata: {}\n\n"
                 return
             q: asyncio.Queue = asyncio.Queue()
             lv.subscribers.add(q)
             try:
-                for ev in list(lv.events):
-                    if ev["seq"] > after:
+                have = list(lv.events)
+                first = have[-tail]["seq"] if 0 < tail < len(have) else -1
+                for ev in have:
+                    if ev["seq"] > after and ev["seq"] >= first:
                         yield "data: " + json.dumps(ev, ensure_ascii=False) + "\n\n"
                 while not await request.is_disconnected():
                     try:
@@ -878,10 +1072,79 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
         await command(need_executor().send(live_or_409(run_id), text))
         return {"ok": True}
 
+    def prompt_text(body: dict, required: bool = True) -> str:
+        text = str(body.get("text") or "").strip()
+        if (required and not text) or len(text) > 20000:
+            raise HTTPException(400, "text is required (at most 20000 characters)" if required
+                                else "text is at most 20000 characters")
+        return text
+
     @app.post("/api/runs/{run_id}/interrupt")
-    async def api_interrupt(run_id: int):
-        await command(need_executor().interrupt(live_or_409(run_id)))
+    async def api_interrupt(run_id: int, body: dict = Body(default={})):
+        """Interrupts the running turn. With `text`: "interrupt and say" - the session gets that prompt once
+        the interrupted turn has ended."""
+        await command(need_executor().interrupt(live_or_409(run_id), prompt_text(body, required=False) or None))
         return {"ok": True}
+
+    # -- the working sessions, by milestone (the prompt box's tabs on the board) --
+    # A milestone has one working session at a time, and a handoff gives it a new run: these routes take
+    # the milestone's key and reach whichever run is its active one now.
+
+    def pending_of(r) -> list:
+        if hasattr(r, "approvals"):
+            return [{"id": a.id, "tool": a.tool, "ask": a.ask, "reason": a.reason}
+                    for a in r.approvals.values() if a.answer is None]
+        return list(getattr(r, "pending", None) or [])
+
+    def sessions_list() -> list[dict]:
+        """Every working session open now, across the workers: one per milestone."""
+        if executor is None:
+            return []
+        online = {s["queue"]: s.get("online") for s in scheds() or []}
+        out = []
+        for r in executor.active_runs():
+            q = getattr(r, "queue", 0) or 0
+            at = getattr(r, "started_at", None)
+            out.append({"mkey": r.mkey, "run": r.id, "sid": getattr(r, "sid", ""), "queue": q,
+                        "label": labels[q] if 0 <= q < len(labels) else str(q),
+                        "online": bool(online.get(q, True)), "state": r.state,
+                        "outcome": getattr(r, "outcome", None), "auto_gate": bool(getattr(r, "auto_gate", False)),
+                        "model": getattr(r, "model_used", None) or getattr(r, "model", None),
+                        "finished": getattr(r, "finished_marker", None),
+                        "started_at": at.isoformat() if hasattr(at, "isoformat") else at,
+                        "pending": pending_of(r)})
+        out.sort(key=lambda x: (x["queue"], x["mkey"]))
+        return out
+
+    def session_of(key: str):
+        run = need_executor().active_for(key.strip().upper())
+        if run is None or run.state not in ACTIVE_STATES:
+            raise HTTPException(409, f"no working session is open on {key.strip().upper()}")
+        return run
+
+    async def session_say(key: str, text: str, interrupt: bool):
+        """The operator's word to a milestone's working session: read between two tool calls of the running
+        turn (nothing is cut), or, with `interrupt`, after that turn is cut."""
+        run = session_of(key)
+        ex = need_executor()
+        await command(ex.interrupt(run, text) if interrupt else ex.send(run, text))
+        return run
+
+    @app.get("/api/sessions")
+    def api_sessions():
+        return {"sessions": sessions_list()}
+
+    @app.post("/api/sessions/{key}/prompt")
+    async def api_session_prompt(key: str, body: dict = Body(...)):
+        """A prompt straight to the milestone's working session. `interrupt`: cut the running turn first."""
+        run = await session_say(key, prompt_text(body), bool(body.get("interrupt")))
+        return {"ok": True, "run": run.id}
+
+    @app.post("/api/sessions/{key}/interrupt")
+    async def api_session_interrupt(key: str):
+        run = session_of(key)
+        await command(need_executor().interrupt(run))
+        return {"ok": True, "run": run.id}
 
     @app.post("/api/runs/{run_id}/auto-gate")
     async def api_auto_gate(run_id: int, body: dict = Body(...)):
@@ -906,6 +1169,11 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
 
     @app.post("/api/runs/{run_id}/resume")
     async def api_resume(run_id: int, body: dict = Body(default={})):
+        run = await resume_run(run_id, body)
+        return {"ok": True, "run": run.id}
+
+    async def resume_run(run_id: int, body: dict):
+        """Resumes an ended run's session as a new run on the worker that ran it."""
         ex = need_executor()
         r = await asyncio.to_thread(run_row, run_id)
         if r["state"] in ACTIVE_STATES and live(run_id):
@@ -924,7 +1192,7 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
             raise HTTPException(400, str(e))
         except RuntimeError as e:
             raise HTTPException(409, str(e))
-        return {"ok": True, "run": run.id}
+        return run
 
     # -- milestone status API (the store is its source of truth) -----------
 
@@ -973,6 +1241,9 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
             chat_last[0] = max(int(time.time() * 1000), chat_last[0] + 1)
             return chat_last[0]
 
+    def acts_json(acts: list) -> str:
+        return json.dumps(acts, separators=(",", ":"), ensure_ascii=False)     # Korean: 3 bytes a letter, not 6
+
     def chat_json(m: dict) -> dict:
         try:
             acts = json.loads(m["actions"]) if m.get("actions") else []
@@ -985,7 +1256,8 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
     def api_chat():
         msgs = [chat_json(m) for m in store.chat_messages()]
         return {"messages": msgs, "models": [{"id": k, "name": v} for k, v in chat.MODELS],
-                "default": chat.DEFAULT_MODEL, "busy": any(m["state"] in ("pending", "working") for m in msgs),
+                "default": chat.DEFAULT_MODEL,
+                "busy": any(m["state"] in ("pending", "working") and m["role"] != "autopilot" for m in msgs),
                 "assistant": bool(assistant_token)}
 
     @app.post("/api/chat")
@@ -998,7 +1270,8 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
             raise HTTPException(400, f"model is one of {', '.join(k for k, _ in chat.MODELS)}")
         if not assistant_token:
             raise HTTPException(503, "the assistant is not set up (RUNNER_ASSISTANT_TOKEN)")
-        if any(m["state"] in ("pending", "working") for m in await asyncio.to_thread(store.chat_messages)):
+        if any(m["state"] in ("pending", "working") and m["role"] != "autopilot"
+               for m in await asyncio.to_thread(store.chat_messages)):
             raise HTTPException(409, "the assistant is still answering the last question")
         now = datetime.now(timezone.utc)
         uid, aid = new_chat_id(), new_chat_id()
@@ -1034,11 +1307,47 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
         if kind == "queue_add":
             qn = parse_queue(a["queue"])
             await enqueue_job(a["mkey"].upper(), a.get("scope") or ALL_STAGES, a.get("note", ""),
-                              bool(a.get("auto_gate", False)), a.get("model", ""), "subscription", qn)
+                              bool(a.get("auto_gate", False)), a.get("model", ""), "subscription", qn,
+                              bool(a.get("blocking", False)))
             return f"{a['mkey'].upper()} is queued in queue {qn}"
+        if kind == "queue_edit":
+            ch = {k: a[k] for k in Scheduler.EDITABLE if k in a}
+            await need_scheduler().edit(a["item"], ch)
+            return f"item {a['item']} changed: {', '.join(ch)}"
+        if kind == "attention_clear":
+            key = a["mkey"].upper()
+            if not await asyncio.to_thread(store.ms_attention_clear, key, "dismissed (assistant, operator's Confirm)",
+                                           datetime.now(timezone.utc)):
+                raise HTTPException(409, f"{key} has no open alert")
+            return f"the alert of {key} is dismissed"
         if kind == "run_stop":
             await command(need_executor().stop(live_or_409(a["run"])))
             return f"run {a['run']} is stopping"
+        if kind == "run_interrupt":
+            await command(need_executor().interrupt(live_or_409(a["run"]), a.get("text") or None))
+            return f"run {a['run']} was interrupted" + (" and sent the prompt" if a.get("text") else "")
+        if kind == "session_prompt":
+            run = await session_say(a["mkey"], a["text"], bool(a.get("interrupt")))
+            return (f"{run.mkey}'s session (run {run.id}) was "
+                    + ("interrupted and sent the prompt" if a.get("interrupt") else "sent the prompt"))
+        if kind == "run_auto_gate":
+            await command(need_executor().set_auto_gate(live_or_409(a["run"]), a["on"]))
+            return f"auto gate {'on' if a['on'] else 'off'} for run {a['run']}"
+        if kind == "run_approval":
+            need_executor().answer(live_or_409(a["run"]), a["approval"], a["allow"], a.get("note", "")[:1000])
+            return f"approval {a['approval']} of run {a['run']} {'allowed' if a['allow'] else 'denied'}"
+        if kind == "run_resume":
+            run = await resume_run(a["run"], {k: a[k] for k in ("text", "model", "auto_gate") if k in a})
+            return f"run {run.id} resumes run {a['run']}"
+        if kind == "ms_status":
+            r = await set_status(a["mkey"].upper(), a["status"],
+                                 ((a.get("note") or f"set to {a['status']}") + " (via the assistant)"))
+            return (f"{a['mkey'].upper()} is {r['status']}"
+                    + ("; " + "; ".join(r["effects"]) if r.get("effects") else "")
+                    + ("" if r.get("changed") else " (it already was)"))
+        if kind == "sync_new":
+            r = await asyncio.to_thread(sync_new)
+            return ("added " + ", ".join(r["added"])) if r.get("added") else (r.get("note") or "no new milestone")
         if kind == "run_prompt":
             await command(need_executor().send(live_or_409(a["run"]), a["text"]))
             return f"run {a['run']} was sent the prompt"
@@ -1067,7 +1376,7 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
                 act["state"], act["result"] = "dismissed", None
             else:
                 act["state"] = "confirmed"          # stored first: a second click cannot run it twice
-                await asyncio.to_thread(store.chat_update, mid, actions=json.dumps(acts, separators=(",", ":")))
+                await asyncio.to_thread(store.chat_update, mid, actions=acts_json(acts))
                 try:
                     act["result"] = await perform(act["kind"], chat.check_action(act["kind"], act["args"]))
                     act["state"] = "done"
@@ -1076,50 +1385,246 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
                 except (ValueError, KeyError, EventError, RuntimeError) as e:
                     act["state"], act["result"] = "failed", str(e.args[0] if e.args else e)
                 act["result"] = (act["result"] or "")[:200]
-            await asyncio.to_thread(store.chat_update, mid, actions=json.dumps(acts, separators=(",", ":")))
+            await asyncio.to_thread(store.chat_update, mid, actions=acts_json(acts))
         return {"ok": True, "action": act}
 
     # What the assistant process does with main: take a question, report progress and the answer, read state.
+
+    # The assistant process serves every project: it finds the next question of any project here, and names
+    # that project (X-Runner-Project) on every read it makes for it. The conversation's rows are the store's.
+
+    def msg_project(m: dict) -> str:
+        return sites.site_for(m.get("project")).key
+
+    def chat_all() -> list[dict]:
+        return root_store.chat_messages()
 
     @app.post("/api/assistant/recover")
     async def assistant_recover():
         """The assistant process starts: an answer it left unfinished is closed with an error."""
         n = 0
-        for m in await asyncio.to_thread(store.chat_messages):
-            if m["role"] == "assistant" and m["state"] == "working":
-                await asyncio.to_thread(store.chat_update, m["id"], state="error",
+        for m in await asyncio.to_thread(chat_all):
+            if m["role"] in ("assistant", "autopilot") and m["state"] == "working":
+                await asyncio.to_thread(root_store.chat_update, m["id"], state="error",
                                         text=(m["text"] + "\n\n" if m["text"] else "") +
                                         "(the assistant restarted before it finished; ask again)")
                 n += 1
         return {"ok": True, "closed": n}
 
-    @app.post("/api/assistant/next")
-    async def assistant_next():
-        msgs = await asyncio.to_thread(store.chat_messages)
-        pend = next((m for m in msgs if m["role"] == "assistant" and m["state"] == "pending"), None)
-        if pend is None:
-            return {}
+    def history_of(msgs: list[dict], before: int, project: str) -> list[dict]:
         hist = [{"role": m["role"], "text": m["text"]} for m in msgs
-                if m["id"] < pend["id"] and m["state"] == "done" and m["text"].strip()]
+                if m["id"] < before and m["state"] == "done" and m["text"].strip() and msg_project(m) == project]
         hist = hist[-chat.HISTORY_MAX_MSGS:]
         while len(hist) > 1 and sum(len(h["text"]) for h in hist) > chat.HISTORY_MAX_CHARS:
             hist.pop(0)
-        await asyncio.to_thread(store.chat_update, pend["id"], state="working")
-        return {"id": str(pend["id"]), "model": pend.get("model") or chat.DEFAULT_MODEL, "history": hist}
+        return hist
+
+    def autopilot_due() -> Optional[dict]:
+        """The project whose autopilot is on and whose next tick is due (the longest waiting first)."""
+        if sites.legacy:
+            return None
+        t = datetime.now(timezone.utc)
+        due = []
+        for r in root_store.project_rows():
+            if r.get("autopilot") != "on" or r["key"] not in sites.sites or not (r.get("goal") or "").strip():
+                continue
+            last = r.get("ap_tick_at")
+            every = max(projects_mod.AP_EVERY_MIN_S, int(r.get("ap_every") or projects_mod.AP_EVERY_DEFAULT_S))
+            if last is None or (t - last).total_seconds() >= every:
+                due.append((last or _EPOCH, r))
+        return min(due, key=lambda x: x[0])[1] if due else None
+
+    @app.post("/api/assistant/next")
+    async def assistant_next():
+        msgs = await asyncio.to_thread(chat_all)
+        pend = next((m for m in msgs if m["role"] == "assistant" and m["state"] == "pending"), None)
+        if pend is not None:
+            key = msg_project(pend)
+            await asyncio.to_thread(root_store.chat_update, pend["id"], state="working")
+            with sites.scope(key):
+                info = await asyncio.to_thread(project_info, key)
+            return {"id": str(pend["id"]), "kind": "question", "project": key, "info": info,
+                    "model": pend.get("model") or chat.DEFAULT_MODEL, "history": history_of(msgs, pend["id"], key)}
+        row = await asyncio.to_thread(autopilot_due)
+        if row is None:
+            return {}
+        key, t = row["key"], datetime.now(timezone.utc)
+        await asyncio.to_thread(sites.autopilot_set, key, tick_at=t)
+        aid = new_chat_id()
+        model = row.get("ap_model") or chat.DEFAULT_MODEL
+        with sites.scope(key):
+            await asyncio.to_thread(store.chat_insert, {"id": aid, "role": "autopilot", "text": "", "model": model,
+                                                        "state": "working", "created_at": t})
+            info = await asyncio.to_thread(project_info, key)
+        hist = [h for h in history_of(msgs, aid, key)]
+        ticks = [h for h in hist if h["role"] == "autopilot"][-chat.AUTOPILOT_HISTORY:]
+        said = [h for h in hist if h["role"] != "autopilot"][-6:]
+        return {"id": str(aid), "kind": "autopilot", "project": key, "info": info, "model": model,
+                "goal": row.get("goal") or "", "history": said + ticks}
+
+    async def own_msg(mid: int, states: tuple) -> Optional[dict]:
+        m = await asyncio.to_thread(root_store.chat_get, mid)
+        return m if m is not None and m["state"] in states else None
 
     @app.post("/api/assistant/{mid}/progress")
     async def assistant_progress(mid: int, body: dict = Body(...)):
-        m = await asyncio.to_thread(store.chat_get, mid)
-        if m is None or m["state"] != "working":
+        m = await own_msg(mid, ("working",))
+        if m is None:
             return {"ok": False}                    # cleared meanwhile, or already closed
-        await asyncio.to_thread(store.chat_update, mid, text=str(body.get("text", ""))[:20000])
+        await asyncio.to_thread(root_store.chat_update, mid, text=str(body.get("text", ""))[:20000])
         return {"ok": True}
+
+    def autopilot_refusal(kind: str, a: dict) -> Optional[str]:
+        """Why the autopilot may not do this action now (None: it may)."""
+        if kind not in chat.AUTOPILOT_ACTIONS:
+            return f"{kind} is the operator's; the autopilot does not do it"
+        if kind == "ms_event" and a.get("kind") != "note":
+            return "the autopilot records notes only; a milestone's status is the operator's"
+        mkey = (a.get("mkey") or "").upper()
+        if kind == "queue_requeue":
+            it = store.queue_item(a["item"])
+            if it is None:
+                return "no such item in this project"
+            mkey = it["mkey"]
+        if kind in ("queue_add", "queue_requeue") and mkey:
+            al = store.ms_attention(mkey)
+            if al is not None and al.get("cleared_at") is None:
+                return f"{mkey} asks for the operator (its alert is open): it is the operator's to answer"
+        if kind == "queue_add":
+            q = parse_queue(a["queue"])
+            if any(st["queue"] == q and st["paused"] for st in scheds() or []):
+                return f"queue {q} is paused: resuming it is the operator's"
+        return None
+
+    def autopilot_gate(key: str) -> bool:
+        """Whether the autopilot queues work with auto gate on: the operator's choice on the board (on unless
+        switched off)."""
+        try:
+            return (root_store.setting(f"ap_gate:{key}") or "on") == "on"
+        except (StoreError, AttributeError):
+            return True
+
+    @app.post("/api/assistant/{mid}/act")
+    async def assistant_act(mid: int, body: dict = Body(...)):
+        """The autopilot does one action itself, in its tick (`mid`), for the tick's project."""
+        m = await own_msg(mid, ("working",))
+        if m is None or m["role"] != "autopilot":
+            raise HTTPException(409, "no autopilot tick is running with that id")
+        key = msg_project(m)
+        if sites.row(key).get("autopilot") != "on":
+            raise HTTPException(409, "the autopilot was switched off")
+        kind = str(body.get("kind", ""))
+        try:
+            a = chat.check_action(kind, body.get("args") or {})
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        with sites.scope(key):
+            why = await asyncio.to_thread(autopilot_refusal, kind, a)
+            if kind == "queue_add":
+                a["auto_gate"] = autopilot_gate(key)     # the operator's choice, not the model's
+                a["blocking"] = False
+            entry = {"n": 0, "kind": kind, "args": a, "reason": str(body.get("reason", ""))[:300],
+                     "label": chat.describe_action(kind, a), "state": "refused", "result": why}
+            if why is None:
+                try:
+                    async with action_lock:
+                        entry["result"] = await perform(kind, a)
+                    entry["state"] = "done"
+                except HTTPException as e:
+                    entry["state"], entry["result"] = "failed", str(e.detail)
+                except (ValueError, KeyError, EventError, RuntimeError) as e:
+                    entry["state"], entry["result"] = "failed", str(e.args[0] if e.args else e)
+        entry["result"] = (entry["result"] or "")[:200]
+        cur = await asyncio.to_thread(root_store.chat_get, mid)
+        acts = json.loads(cur["actions"]) if cur and cur.get("actions") else []
+        entry["n"] = len(acts)
+        acts.append(entry)
+        while len(escape(acts_json(acts)).encode()) > 1300 and len(acts) > 1:
+            acts.pop(0)                                 # the latest are kept; the report says the rest
+        await asyncio.to_thread(root_store.chat_update, mid, actions=acts_json(acts))
+        log.info("autopilot %s: %s -> %s: %s", key, entry["label"], entry["state"], entry["result"])
+        return {"ok": entry["state"] == "done", "state": entry["state"], "result": entry["result"]}
+
+    @app.post("/api/assistant/{mid}/goal")
+    async def assistant_goal(mid: int, body: dict = Body(...)):
+        """The autopilot says the goal is reached (or cannot be without the operator): it stops."""
+        m = await own_msg(mid, ("working",))
+        if m is None or m["role"] != "autopilot":
+            raise HTTPException(409, "no autopilot tick is running with that id")
+        why = " ".join(str(body.get("why", "")).split())[:900] or "goal reached"
+        await asyncio.to_thread(sites.autopilot_set, msg_project(m), state="done", note=why)
+        log.info("autopilot %s: done: %s", msg_project(m), why)
+        return {"ok": True}
+
+    def autopilot_view(key: Optional[str] = None) -> dict:
+        key = key or sites.key()
+        row = sites.row(key)
+        return {"project": key, "state": row.get("autopilot") or "off", "goal": row.get("goal") or "",
+                "model": row.get("ap_model") or chat.DEFAULT_MODEL,
+                "every": int(row.get("ap_every") or projects_mod.AP_EVERY_DEFAULT_S),
+                "gate": autopilot_gate(key), "note": row.get("ap_note") or "",
+                "last_tick": kst(row["ap_tick_at"], "%m-%d %H:%M:%S") if row.get("ap_tick_at") else "",
+                "skills": len(sites.catalog(key)) if not sites.legacy else 0,
+                "assistant": bool(assistant_token), "available": not sites.legacy}
+
+    @app.get("/api/autopilot")
+    def api_autopilot():
+        try:
+            return autopilot_view()
+        except StoreError as e:
+            raise refuse(e)
+
+    @app.post("/api/autopilot")
+    def api_autopilot_set(body: dict = Body(...)):
+        """The operator's settings of the scoped project's autopilot; state on starts a tick at once."""
+        with_projects()
+        key = sites.key()
+        f: dict = {}
+        if "goal" in body:
+            f["goal"] = str(body["goal"])
+        if body.get("model"):
+            if body["model"] not in dict(chat.MODELS):
+                raise HTTPException(400, f"model is one of {', '.join(k for k, _ in chat.MODELS)}")
+            f["model"] = body["model"]
+        if "every" in body:
+            f["every"] = body["every"]
+        if "state" in body:
+            if body["state"] not in ("on", "off"):
+                raise HTTPException(400, "state is on or off")
+            f["state"] = body["state"]
+        try:
+            if "gate" in body:
+                root_store.setting_put(f"ap_gate:{key}", "on" if chat.as_bool(body["gate"]) else "off",
+                                       datetime.now(timezone.utc))
+            goal = f.get("goal", sites.row(key).get("goal") or "")
+            if f.get("state") == "on":
+                if not goal.strip():
+                    raise ValueError("the autopilot needs a goal")
+                if not assistant_token:
+                    raise ValueError("the assistant is not set up (RUNNER_ASSISTANT_TOKEN): no session can run the autopilot")
+                f["tick_at"] = None             # the first tick is due at once
+                f["note"] = None
+            sites.autopilot_set(key, **f)
+        except (ValueError, KeyError, StoreError) as e:
+            raise refuse(e)
+        log.info("autopilot %s: %s", key, ", ".join(f"{k}={str(v)[:40]}" for k, v in f.items()))
+        return {"ok": True, "autopilot": autopilot_view(key)}
 
     @app.post("/api/assistant/{mid}/done")
     async def assistant_done(mid: int, body: dict = Body(...)):
-        m = await asyncio.to_thread(store.chat_get, mid)
-        if m is None or m["state"] not in ("working", "pending"):
+        m = await own_msg(mid, ("working", "pending"))
+        if m is None:
             return {"ok": False}
+        if m["role"] == "autopilot":
+            text = str(body.get("text", "")).strip()
+            err = body.get("error")
+            note = (f"Error: {err}" if err else text)[:900] or "(no report)"
+            await asyncio.to_thread(root_store.chat_update, mid, text=(text + (f"\n\nError: {err}" if err else ""))
+                                    or "(no report)", state="error" if err else "done")
+            key = msg_project(m)
+            if sites.row(key).get("autopilot") == "on":
+                await asyncio.to_thread(sites.autopilot_set, key, note=note)
+            return {"ok": True}
         text = str(body.get("text", "")).strip()
         err = body.get("error")
         acts = []
@@ -1131,22 +1636,23 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
                 continue
             acts.append({"n": len(acts), "kind": kind, "args": args, "reason": str(a.get("reason", ""))[:300],
                          "label": chat.describe_action(kind, args), "state": "proposed", "result": None})
-        raw = json.dumps(acts, separators=(",", ":"))
+        raw = acts_json(acts)
         while len(escape(raw).encode()) > 1300 and acts:      # the column holds 1400 bytes, escaped
-            acts.pop()
-            raw = json.dumps(acts, separators=(",", ":"))
-        await asyncio.to_thread(store.chat_update, mid, text=text or ("(no answer)" if not err else ""),
+            lost = acts.pop()
+            text += f"\n\n(a proposal was dropped, too long to keep with this answer: {lost['label'][:80]})"
+            raw = acts_json(acts)
+        await asyncio.to_thread(root_store.chat_update, mid, text=text or ("(no answer)" if not err else ""),
                                 state="error" if err else "done", actions=raw if acts else None)
         if err:
-            await asyncio.to_thread(store.chat_update, mid, text=(text + "\n\n" if text else "") + f"Error: {err}"[:900])
+            await asyncio.to_thread(root_store.chat_update, mid, text=(text + "\n\n" if text else "") + f"Error: {err}"[:900])
         return {"ok": True}
 
     def kst_s(v):
         return (kst(v, "%m-%d %H:%M:%S") + " KST") if v else None
 
     def item_view(i: dict) -> dict:
-        return {k: i.get(k) for k in ("id", "mkey", "scope", "state", "model", "billing", "auto_gate", "run_id",
-                                      "resume_of", "outcome")} | {"ended": kst_s(i.get("ended_at"))}
+        return {k: i.get(k) for k in ("id", "mkey", "scope", "state", "model", "billing", "auto_gate", "blocking",
+                                      "run_id", "resume_of", "outcome")} | {"ended": kst_s(i.get("ended_at"))}
 
     @app.get("/api/assistant/read/queues")
     def assistant_read_queues():
@@ -1158,11 +1664,69 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
                         "paused": st["paused"],
                         "pause": {"since": kst_s(p.get("at")), "caused_by": it.get("mkey"), "item_state": it.get("state")}
                         if st["paused"] else None,
-                        "worker": st.get("worker"), "error": st.get("last_error"), "waiting_on": st.get("waiting_on"),
+                        "worker": st.get("worker"), "worker_checked": kst_s(st.get("last_tick")),
+                        "error": st.get("last_error"), "waiting_on": st.get("waiting_on"),
                         "current": item_view(st["current"]) if st["current"] else None,
                         "queued": [item_view(i) for i in st["queued"]],
+                        "other_projects": st.get("others") or [],
                         "recent": [item_view(i) for i in (st.get("history") or [])[:5]]})
-        return {"queues": out}
+        return {"queues": out, "needs_operator": [
+            {"milestone": a["mkey"], "kind": a["kind"], "since": (a["at_kst"] + " KST") if a["at_kst"] else None,
+             "reason": a["reason"][:400], "run": a["run"], "item": a["item"], "queue": a["queue"]}
+            for a in attention_list() if a["project"] == sites.key()]}
+
+    @app.get("/api/assistant/read/board")
+    def assistant_read_board():
+        """Every milestone of the project: status, stages landed of planned, open items, where it is queued."""
+        snap = snapshot()
+        states = ms_states_safe()
+        where: dict[str, str] = {}
+        for st in scheds() or []:
+            if st["current"]:
+                where[st["current"]["mkey"]] = f"running in queue {st['queue']}"
+            for i in st["queued"]:
+                where.setdefault(i["mkey"], f"queued in queue {st['queue']}")
+        out = []
+        for m in store.milestones(snap["id"]):
+            st = states.get(m["key"])
+            out.append({"milestone": m["key"], "title": (m["title"] or "")[:100],
+                        "status": st["status"] if st else m["eff_status"],
+                        "stage": st["stage"] if st else None,
+                        "stages": f"{len(st['landed']) if st else m['stages_landed']} of {m['stages_planned']} landed",
+                        "open_items": m["open_items"], "order": m.get("order_path"), "queue": where.get(m["key"])})
+        return {"commit": snap["commit"], "milestones": out}
+
+    def project_info(key: Optional[str] = None) -> dict:
+        """The project as its orchestration session is told of it."""
+        key = key or sites.key()
+        info = {"project": key, "name": sites.site(key).name, "repos": [], "skills": [], "goal": ""}
+        if sites.legacy:
+            return info
+        try:
+            d = sites.describe(key)
+            info["repos"] = [r for r in ([d["main"]] if d["main"] else []) + d["subs"]]
+            info["skills"] = sites.catalog(key)
+            info["goal"] = sites.row(key).get("goal") or ""
+        except (StoreError, KeyError):
+            log.exception("project %s could not be described", key)
+        return info
+
+    @app.get("/api/assistant/read/project")
+    def assistant_read_project():
+        row = sites.row()
+        return {**project_info(), "autopilot": row.get("autopilot"), "last_tick": kst_s(row.get("ap_tick_at")),
+                "last_note": row.get("ap_note")}
+
+    @app.get("/api/assistant/read/skill/{sid}")
+    def assistant_read_skill(sid: int):
+        k = own_skill(sid)
+        if not k["enabled"]:
+            raise HTTPException(404, "the skill is switched off")
+        text = sites.skill_text(k)
+        if not text:
+            raise HTTPException(409, "the skill's file cannot be read now")
+        return {"id": k["id"], "name": k["name"], "source": k["source"], "path": k["path"],
+                "text": text[:projects_mod.SKILL_MAX_CHARS]}
 
     @app.get("/api/assistant/read/progress")
     def assistant_read_progress():
@@ -1202,12 +1766,29 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
         row = lv.summary() if lv is not None else run_row(run_id)
         evs = list(lv.events) if lv is not None else [json.loads(b) for b in store.events(run_id)]
         keep = ("id", "mkey", "sid", "state", "outcome", "queue", "worker", "model", "billing", "turns", "cost",
-                "auto_gate", "started_at", "ended_at")
+                "auto_gate", "started_at", "ended_at", "pending", "finished_marker", "last_error", "session_id")
         return {**{k: (kst_s(v) if k.endswith("_at") and v else v) for k, v in row.items() if k in keep},
                 "events_total": len(evs),
                 "last_events": [{"at": kst_s(e.get("ts")), "kind": e.get("kind"),
                                  "text": str(e.get("text") or e.get("ask") or e.get("what") or e.get("name") or
                                              e.get("outcome") or "")[:300]} for e in evs[-12:]]}
+
+    @app.get("/api/assistant/read/sessions")
+    def assistant_read_sessions():
+        """Every working session open now: its milestone, run, queue and worker, state, what it waits for
+        (`pending`: tool calls held for the operator) and its last lines."""
+        out = []
+        for s in sessions_list():
+            lv = live(s["run"])
+            evs = [e for e in (list(lv.events) if lv is not None else [])
+                   if e.get("kind") in ("text", "operator", "approval", "denied", "error", "failure", "turn-end")
+                   and not e.get("heartbeat") and not e.get("first")]
+            out.append({**s, "started_at": kst_s(getattr(lv, "started_at", None)),
+                        "last_lines": [{"at": kst_s(e.get("ts")), "kind": e.get("kind"),
+                                        "text": str(e.get("text") or e.get("ask") or e.get("detail") or
+                                                    e.get("reason") or e.get("subtype") or "")[:300]}
+                                       for e in evs[-4:]]})
+        return {"sessions": out}
 
     @app.get("/api/assistant/read/out_of_queue")
     def assistant_read_left():
@@ -1218,7 +1799,7 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
 
     @app.get("/api/status")
     def api_status():
-        st = syncer.state if syncer else None
+        st = syn().state if syn() else None
         latest = None
         try:
             latest = store.latest()
@@ -1250,6 +1831,20 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
         return {"commit": snap["commit"], "milestone": m, "stages": store.stages(snap["id"], key),
                 "items": store.items(snap["id"], key)}
 
+    @app.post("/api/milestones/{key}/memo")
+    async def api_milestone_memo(key: str, body: dict = Body(...)):
+        """The operator's memo on a milestone page: replaced whole, '' clears it. Not under /api/ms/: a
+        session's msync token must not reach it, and nothing hands it to a session."""
+        text = str(body.get("text") or "").replace("\r\n", "\n").strip()
+        if len(escape(text).encode()) > MEMO_MAX_BYTES:
+            raise HTTPException(400, f"the memo is longer than {MEMO_MAX_BYTES} bytes (UTF-8)")
+        if await asyncio.to_thread(lambda: store.milestone(snapshot()["id"], key)) is None:
+            raise HTTPException(404, f"no milestone {key}")
+        at = datetime.now(timezone.utc)
+        text = mask_secrets(text)
+        await asyncio.to_thread(store.ms_memo_put, key, text, at)
+        return {"text": text, "updated_at": at.isoformat()}
+
     @app.post("/api/milestones/{key}/status")
     async def api_milestone_status(key: str, body: dict = Body(...)):
         """The milestone page's status control: the operator sets the work status, and the queues follow it.
@@ -1257,7 +1852,10 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
         one) stops its active run and takes its items out of the queues - removed when paused or abandoned,
         done when closed - without pausing a queue; open, written and branch-only leave the queues as they are.
         Not under /api/ms/: a session's msync token must not reach it."""
-        status, note = str(body.get("status") or ""), " ".join(str(body.get("note") or "").split())[:400]
+        return await set_status(key, str(body.get("status") or ""), str(body.get("note") or ""))
+
+    async def set_status(key: str, status: str, note: str) -> dict:
+        note = " ".join(note.split())[:400]
         if status not in STATUSES:
             raise HTTPException(400, f"status must be one of {', '.join(STATUSES)}")
         m = await asyncio.to_thread(lambda: store.milestone(snapshot()["id"], key))
@@ -1294,13 +1892,13 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
 
     @app.post("/api/sync")
     def api_sync(force: bool = False):
-        if syncer is None:
+        if syn() is None:
             raise HTTPException(409, "no syncer in this process")
         now = time.monotonic()
         if now - last_forced[0] < SYNC_COOLDOWN_S:
             raise HTTPException(429, f"one sync per {SYNC_COOLDOWN_S} s")
         last_forced[0] = now
-        return syncer.run_once(force=force)
+        return syn().run_once(force=force)
 
     if publisher is None:
         from ..executor import default_cli_path
@@ -1309,7 +1907,8 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
 
     if summarizer is None:
         from ..executor import default_cli_path as _cli
-        summarizer = WorkSummarizer(store, cfg.data_dir, _cli())
+        # Its loop runs outside a request: it works on the first project's orders.
+        summarizer = WorkSummarizer(sites.site(sites.first_key).store, cfg.data_dir, _cli())
 
     @app.on_event("startup")
     async def _start_summarizer():
@@ -1358,13 +1957,208 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
     @app.post("/api/sync/new")
     def api_sync_new():
         """Header icon: look for newly registered milestones and add them. Add-only."""
-        if syncer is None:
+        return sync_new()
+
+    def sync_new() -> dict:
+        if syn() is None:
             raise HTTPException(409, "no syncer in this process")
         now = time.monotonic()
         if now - last_forced[0] < SYNC_COOLDOWN_S:
             raise HTTPException(429, f"one sync per {SYNC_COOLDOWN_S} s")
         last_forced[0] = now
-        return syncer.add_new()
+        return syn().add_new()
+
+    # -- projects, their repositories and skills (runner/projects.py) ----------
+
+    def with_projects() -> None:
+        if sites.legacy:
+            raise HTTPException(409, "this store has no projects")
+
+    def refuse(e: Exception) -> HTTPException:
+        if isinstance(e, KeyError):
+            return HTTPException(404, str(e.args[0] if e.args else e))
+        if isinstance(e, StoreError):
+            return HTTPException(503, f"store unavailable: {e}")
+        msg = str(e)
+        return HTTPException(409 if "already" in msg else 400, msg)
+
+    def own_repo(rid) -> dict:
+        """A repository of the scoped project (404 for another project's)."""
+        with_projects()
+        try:
+            r = sites.repo(int(rid))
+        except (KeyError, ValueError, TypeError):
+            raise HTTPException(404, "no such repository")
+        if r["project"] != sites.key():
+            raise HTTPException(404, "no such repository")
+        return r
+
+    def own_skill(sid) -> dict:
+        with_projects()
+        try:
+            k = sites.skill(int(sid))
+        except (KeyError, ValueError, TypeError):
+            raise HTTPException(404, "no such skill")
+        if k["project"] != sites.key():
+            raise HTTPException(404, "no such skill")
+        return k
+
+    def skill_view(k: dict) -> dict:
+        return {"id": str(k["id"]), "repo": str(k["repo"]), "name": k["name"], "kind": k["kind"],
+                "description": k["descr"], "source": k["source"], "path": k["path"], "enabled": bool(k["enabled"]),
+                "updated": kst(k["updated_at"], "%Y-%m-%d %H:%M")}
+
+    def repo_view(r: dict, skills: Optional[list] = None) -> dict:
+        ks = skills if skills is not None else sites.skills(repo=r["id"])
+        return {"id": str(r["id"]), "role": r["role"], "name": r["name"], "url": r["url"],
+                "web": projects_mod.web_url(r["url"]), "branch": r["branch"], "local_dir": r.get("local_dir") or "",
+                "dir": projects_mod.dir_state(r.get("local_dir")),
+                "scan_at": kst(r["scan_at"], "%Y-%m-%d %H:%M:%S") if r.get("scan_at") else "",
+                "scan_error": r.get("scan_error") or "",
+                "skills": [skill_view(k) for k in ks if k["repo"] == r["id"]]}
+
+    def repos_list() -> list[dict]:
+        ks = sites.skills()
+        return [repo_view(r, ks) for r in sites.repos()]
+
+    def project_view(row: dict) -> dict:
+        return {"key": row["key"], "name": row["name"], "first": row["slot"] == 0,
+                "current": row["key"] == sites.current()}
+
+    @app.get("/repos", response_class=HTMLResponse)
+    def repos_page(request: Request):
+        try:
+            snap = store.latest()
+            repos = repos_list()
+            rows = [project_view(r) for r in sites.rows()]
+        except StoreError as e:
+            raise HTTPException(503, f"store unavailable: {e}")
+        return page(request, "repos.html", {"snap": snap, "repos": repos, "project_rows": rows,
+                                            "skill_max": projects_mod.MANUAL_MAX_CHARS})
+
+    @app.get("/api/projects")
+    def api_projects():
+        return {"projects": [project_view(r) for r in sites.rows()], "current": sites.current()}
+
+    @app.post("/api/projects")
+    def api_project_create(body: dict = Body(...)):
+        with_projects()
+        try:
+            site = sites.create(str(body.get("key", "")), str(body.get("name", "")), str(body.get("url", "")),
+                                str(body.get("branch", "") or "dev"), str(body.get("local_dir", "")))
+            main = sites.main_repo(site.key)
+            if main is not None and main.get("local_dir"):
+                sites.scan(main["id"], fetch=False)
+            sites.set_current(site.key)
+        except (ValueError, KeyError, StoreError) as e:
+            raise refuse(e)
+        return {"ok": True, "key": site.key}
+
+    @app.post("/api/projects/current")
+    def api_project_choose(body: dict = Body(...)):
+        """The header's choice: which project the pages work on. A setting of the whole runner."""
+        try:
+            sites.set_current(str(body.get("key", "")))
+        except (KeyError, StoreError) as e:
+            raise refuse(e)
+        return {"ok": True, "key": sites.current()}
+
+    @app.post("/api/projects/{key}")
+    def api_project_edit(key: str, body: dict = Body(...)):
+        with_projects()
+        if key not in sites.sites:
+            raise HTTPException(404, "no such project")
+        try:
+            sites.rename(key, str(body.get("name", "")))
+        except (ValueError, StoreError) as e:
+            raise refuse(e)
+        return {"ok": True}
+
+    @app.get("/api/repos")
+    def api_repos():
+        try:
+            return {"project": sites.key(), "repos": repos_list()}
+        except StoreError as e:
+            raise refuse(e)
+
+    @app.post("/api/repos")
+    def api_repo_add(body: dict = Body(...)):
+        with_projects()
+        try:
+            r = sites.repo_add(str(body.get("url", "")), str(body.get("branch", "")), str(body.get("local_dir", "")))
+            scan = sites.scan(r["id"])
+            return {"ok": True, "repo": repo_view(sites.repo(r["id"])), "scan": scan}
+        except (ValueError, KeyError, StoreError) as e:
+            raise refuse(e)
+
+    @app.post("/api/repos/{rid}")
+    def api_repo_edit(rid: int, body: dict = Body(...)):
+        r = own_repo(rid)
+        try:
+            sites.repo_edit(r["id"], {k: str(body[k]) for k in ("url", "branch", "local_dir") if k in body})
+            scan = sites.scan(r["id"], fetch=False) if "local_dir" in body else None
+            return {"ok": True, "repo": repo_view(sites.repo(r["id"])), "scan": scan}
+        except (ValueError, KeyError, StoreError) as e:
+            raise refuse(e)
+
+    @app.post("/api/repos/{rid}/remove")
+    def api_repo_remove(rid: int):
+        r = own_repo(rid)
+        try:
+            sites.repo_remove(r["id"])
+        except (ValueError, KeyError, StoreError) as e:
+            raise refuse(e)
+        return {"ok": True}
+
+    @app.post("/api/repos/{rid}/scan")
+    def api_repo_scan(rid: int):
+        r = own_repo(rid)
+        try:
+            scan = sites.scan(r["id"])
+            return {"ok": not scan["error"], "scan": scan, "repo": repo_view(sites.repo(r["id"]))}
+        except StoreError as e:
+            raise refuse(e)
+
+    @app.post("/api/repos/{rid}/skills")
+    def api_skill_add(rid: int, body: dict = Body(...)):
+        r = own_repo(rid)
+        try:
+            k = sites.skill_write(r["id"], str(body.get("name", "")), str(body.get("description", "")),
+                                  str(body.get("body", "")))
+        except (ValueError, KeyError, StoreError, OSError) as e:
+            raise refuse(e)
+        return {"ok": True, "skill": skill_view(k)}
+
+    @app.get("/api/skills/{sid}")
+    def api_skill(sid: int):
+        k = own_skill(sid)
+        text = sites.skill_text(k)
+        _, body = projects_mod.parse_front(text)
+        return {**skill_view(k), "text": text[:projects_mod.SKILL_MAX_CHARS], "body": body[:projects_mod.SKILL_MAX_CHARS],
+                "readable": bool(text)}
+
+    @app.post("/api/skills/{sid}")
+    def api_skill_edit(sid: int, body: dict = Body(...)):
+        k = own_skill(sid)
+        try:
+            if "body" in body or "description" in body:
+                _, old = projects_mod.parse_front(sites.skill_text(k))
+                k = sites.skill_write(k["repo"], k["name"], str(body.get("description", k["descr"])),
+                                      str(body.get("body", old)), sid=k["id"])
+            if "enabled" in body:
+                sites.skill_enable(k["id"], chat.as_bool(body["enabled"]))
+            return {"ok": True, "skill": skill_view(sites.skill(k["id"]))}
+        except (ValueError, KeyError, StoreError, OSError) as e:
+            raise refuse(e)
+
+    @app.post("/api/skills/{sid}/remove")
+    def api_skill_remove(sid: int):
+        k = own_skill(sid)
+        try:
+            sites.skill_remove(k["id"])
+        except (ValueError, KeyError, StoreError) as e:
+            raise refuse(e)
+        return {"ok": True}
 
     # -- SSE: board updates ------------------------------------------------
 
@@ -1438,13 +2232,13 @@ def create_app(cfg: Config, store: Store, syncer: Optional[Syncer] = None, start
                 task.cancel()
             await executor.shutdown()
 
-    if syncer is not None and start_sync:
+    if start_sync and (syncer is not None or not sites.legacy):
         @app.on_event("startup")
         def _start_sync():
-            app.state.sync_thread, app.state.sync_stop = syncer.start()
+            sites.start()           # every project's syncer, and the skills scan
 
         @app.on_event("shutdown")
         def _stop_sync():
-            app.state.sync_stop.set()
+            sites.stop()
 
     return app

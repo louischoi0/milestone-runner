@@ -210,3 +210,53 @@ def test_an_item_is_taken_out_once_and_only_as_done_or_removed(world):
         asyncio.run(sc.take_out(1, "failed", "x"))
     assert asyncio.run(sc.take_out(1, "removed", "x"))["state"] == "running"
     assert asyncio.run(sc.take_out(1, "removed", "again")) is None and store.items[1]["outcome"] == "x"
+
+
+# -- the operator's memo (POST /api/milestones/<key>/memo) ---------------------------------------------
+
+class MemoStore(MemStore):
+    def __init__(self):
+        super().__init__()
+        self.memos: dict[str, dict] = {}
+
+    def ms_memo(self, mkey):
+        return dict(self.memos[mkey]) if mkey in self.memos else None
+
+    def ms_memo_put(self, mkey, text, at):
+        self.memos[mkey] = {"text": text, "updated_at": at}
+
+
+@pytest.fixture
+def memo_world():
+    store, ex = MemoStore(), Runs()
+    cfg = dataclasses.replace(config_mod.load(), api_key=KEY, web_host="127.0.0.1")
+    return TestClient(create_app(cfg, store, None, start_sync=False, executor=ex)), store
+
+
+def memo(c, key, text, headers=BROWSER):
+    return c.post(f"/api/milestones/{key}/memo", headers=headers, json={"text": text})
+
+
+def test_the_memo_is_kept_whole_replaced_and_cleared(memo_world):
+    c, store = memo_world
+    r = memo(c, "ZA", "  sort: WAL family\r\nnext quarter  ")
+    assert r.status_code == 200, r.text
+    assert r.json()["text"] == "sort: WAL family\nnext quarter" and store.memos["ZA"]["text"] == r.json()["text"]
+    assert memo(c, "ZA", "B").json()["text"] == "B" and store.memos["ZA"]["text"] == "B"
+    assert memo(c, "ZA", "").status_code == 200 and store.memos["ZA"]["text"] == ""
+    assert store.events == [] and store.states == {}            # no status, history or session record is touched
+
+
+def test_a_memo_too_long_or_for_no_milestone_is_refused_and_a_key_in_it_is_masked(memo_world):
+    c, store = memo_world
+    assert memo(c, "ZQ", "x").status_code == 404
+    assert memo(c, "ZA", "가" * 1100).status_code == 400 and "ZA" not in store.memos     # 3300 bytes
+    assert memo(c, "ZA", "가" * 1000).status_code == 200
+    r = memo(c, "ZA", "key sk-ant-api03-" + "a" * 30)
+    assert "sk-ant-api03-aaaa" not in store.memos["ZA"]["text"] and "[masked]" in r.json()["text"]
+
+
+def test_the_memo_needs_the_operators_key(memo_world):
+    c, store = memo_world
+    assert memo(c, "ZA", "x", headers={"host": "127.0.0.1:8740"}).status_code in (401, 403)
+    assert store.memos == {}

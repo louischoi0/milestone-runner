@@ -70,6 +70,7 @@ class WorkerConfig:
     name: str
     ckdbs_dir: Path
     key_file: Path
+    fallback_key_file: Optional[Path] = None
 
     @staticmethod
     def load() -> "WorkerConfig":
@@ -87,6 +88,8 @@ class WorkerConfig:
             ckdbs_dir=Path(os.environ.get("RUNNER_CKDBS_DIR") or str(home / "workspaces" / "ckdbs")),
             key_file=Path(os.environ.get("RUNNER_ANTHROPIC_KEY_FILE")
                           or str(home / ".config" / "milestone-runner" / "anthropic.key")),
+            fallback_key_file=Path(os.environ.get("RUNNER_ANTHROPIC_FALLBACK_KEY_FILE")
+                                   or str(home / ".config" / "milestone-runner" / "anthropic-fallback.key")),
         )
 
 
@@ -334,7 +337,7 @@ class Worker:
         if executor is None:
             executor = Executor(WorkerStore(self.outbox), cfg.ckdbs_dir, limits_from_env(),
                                 cli_path=default_cli_path(), queue=cfg.queue)
-            executor.apikey = ApiKey(cfg.key_file)
+            executor.apikey = ApiKey(cfg.key_file, cfg.fallback_key_file)
         self.ex = executor
         self.ex.queue = cfg.queue
         self.ex.store = WorkerStore(self.outbox)
@@ -391,7 +394,7 @@ class Worker:
             if op == "send":
                 await self.ex.send(run, str(c.get("text") or ""))
             elif op == "interrupt":
-                await self.ex.interrupt(run)
+                await self.ex.interrupt(run, str(c["then"]) if c.get("then") else None)
             elif op == "stop":
                 await self.ex.stop(run)
             elif op == "auto_gate":

@@ -54,6 +54,7 @@ class MirrorRun:
         self.id = int(summary["id"])
         self.queue = queue
         self.mkey = summary.get("mkey", "")
+        self.project = summary.get("project") or None      # the project's key; None = the first project
         self.mid = summary.get("mid") or self.mkey.split(".")[0]
         self.sid = summary.get("sid", "")
         self.branch = summary.get("branch", "")
@@ -99,7 +100,8 @@ class MirrorRun:
         iso = lambda v: v.isoformat() if hasattr(v, "isoformat") else v
         return {
             "id": self.id, "mkey": self.mkey, "mid": self.mid, "sid": self.sid, "branch": self.branch,
-            "queue": self.queue, "worktree": self.worktree, "session_id": self.session_id, "state": self.state,
+            "queue": self.queue, "project": self.project, "worktree": self.worktree,
+            "session_id": self.session_id, "state": self.state,
             "outcome": self.outcome, "cost": self.cost, "turns": self.turns, "errors": self.errors,
             "auto_gate": self.auto_gate, "billing": self.billing, "auto_continues": self.auto_continues,
             "model": self.model, "model_used": self.model_used, "finished_marker": self.finished_marker,
@@ -147,6 +149,7 @@ class Hub:
         self.labels = [queue_label(q, labels) for q in range(queues)]
         self.runs: dict[int, MirrorRun] = {}
         self.ms = None              # MsState, set by the web app
+        self.sites = None           # projects.Sites, set by the web app: a run's status goes to its project
         self.schedulers = None      # QueueSet, set by `serve`
         self.apikey = _AnyKey(self)
         self.closing = None         # the executor's flag; main's stop ends no session
@@ -170,10 +173,10 @@ class Hub:
     def active_runs(self) -> list[MirrorRun]:
         return [r for r in self.runs.values() if r.state in ACTIVE_STATES]
 
-    def active_for(self, mkey: str) -> Optional[MirrorRun]:
-        """Across every worker: a milestone has one worktree on one host."""
+    def active_for(self, mkey: str, project: Optional[str] = None) -> Optional[MirrorRun]:
+        """Across every worker: a milestone (of one project) has one worktree on one host."""
         for r in self.active_runs():
-            if r.mkey == mkey:
+            if r.mkey == mkey and (r.project or None) == (project or None):
                 return r
         return None
 
@@ -229,15 +232,17 @@ class Hub:
     async def start(self, *, mkey: str, mid: str, sid: str, order_path: str, note: str = "",
                     resume_of: Optional[dict] = None, handoff_of: Optional[dict] = None,
                     auto_gate: bool = False, model: Optional[str] = None, billing: Optional[str] = None,
-                    queue: Optional[int] = None) -> MirrorRun:
+                    queue: Optional[int] = None, repo: Optional[dict] = None) -> MirrorRun:
         """Starts a run now on a queue's worker (Go ahead, Resume). A resumed
-        run goes to the worker that ran it: its session is on that host."""
+        run goes to the worker that ran it: its session is on that host.
+        `repo`: the project's repositories (projects.describe); None = the first project."""
         if resume_of is not None:
             queue = resume_of.get("queue", 0)
         l = self._online_or_raise(queue or 0)
         model = check_model(model)
         billing = self.check_billing(billing, l.queue)
-        busy = self.active_for(mkey)
+        project = repo.get("project") if repo and not repo.get("first") else None
+        busy = self.active_for(mkey, project)
         if busy is not None:
             raise RuntimeError(f"run {busy.id} is already active on {mkey} (queue {busy.queue}); "
                                "its worktree takes one session at a time")
@@ -245,7 +250,7 @@ class Hub:
         cid = self._push(l.queue, "start", args={
             "mkey": mkey, "mid": mid, "sid": sid, "order_path": order_path, "note": note,
             "resume_of": row(resume_of), "handoff_of": row(handoff_of), "auto_gate": bool(auto_gate),
-            "model": model, "billing": billing})
+            "model": model, "billing": billing, **({"repo": repo} if project else {})})
         fut = asyncio.get_running_loop().create_future()
         self._waiting[cid] = fut
         try:
@@ -271,8 +276,8 @@ class Hub:
     async def send(self, run: MirrorRun, text: str) -> None:
         self._command(run, "send", text=text)
 
-    async def interrupt(self, run: MirrorRun) -> None:
-        self._command(run, "interrupt")
+    async def interrupt(self, run: MirrorRun, then: Optional[str] = None) -> None:
+        self._command(run, "interrupt", **({"then": then} if then else {}))
 
     async def stop(self, run: MirrorRun) -> None:
         self._command(run, "stop")
@@ -476,13 +481,32 @@ class Hub:
             await asyncio.to_thread(store.approval_answer, int(a[0]), a[1], a[2], a[3])
         elif name == "ms_apply":
             if self.ms is not None:
-                await asyncio.to_thread(lambda: self.ms.apply(a[0], a[1], **a[2]))
+                project = await self._project_of((a[2] or {}).get("run_id"))
+
+                def record():
+                    if self.sites is None:
+                        return self.ms.apply(a[0], a[1], **a[2])
+                    with self.sites.scope(project):         # the status and history of the run's own project
+                        return self.ms.apply(a[0], a[1], **a[2])
+                await asyncio.to_thread(record)
         elif name == "result":
             fut = self._waiting.get(int(a[0]))
             if fut is not None and not fut.done():
                 fut.set_result((bool(a[1]), a[2] or {}))
         else:
             raise ValueError(f"unknown op {name}")
+
+    async def _project_of(self, run_id) -> Optional[str]:
+        """The project a run is of (None = the first), from the mirror or the store."""
+        try:
+            rid = int(run_id)
+        except (TypeError, ValueError):
+            return None
+        run = self.runs.get(rid)
+        if run is not None:
+            return run.project
+        row = await asyncio.to_thread(self.store.run, rid)
+        return (row or {}).get("project") or None
 
     # -- worker -> main: its queue, ids --------------------------------------
 

@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import subprocess
+from datetime import datetime, timezone
 from pathlib import Path
 
 
@@ -55,6 +56,38 @@ class Mirror:
         if proc.returncode != 0:
             return None
         return proc.stdout.decode("utf-8", errors="replace")
+
+    def line_times(self, sha: str, path: str) -> dict[int, datetime]:
+        """Line number (1-based) -> the author time of the commit that last changed that line of `path` as it
+        is at `sha` (git blame). {} when the file is not there."""
+        proc = self._git("blame", "--line-porcelain", sha, "--", path, check=False, timeout=30)
+        if proc.returncode != 0:
+            return {}
+        out: dict[int, datetime] = {}
+        line, at = 0, None
+        for raw in proc.stdout.decode("utf-8", errors="replace").split("\n"):
+            if raw.startswith("\t"):                # the line's own text ends its header
+                if line and at is not None:
+                    out[line] = at
+                line, at = 0, None
+            elif raw.startswith("author-time "):
+                try:
+                    at = datetime.fromtimestamp(int(raw.split()[1]), timezone.utc)
+                except (ValueError, IndexError):
+                    at = None
+            elif not line:
+                head = raw.split()
+                # "<40-hex sha> <line in the original> <line in the final file> [<lines in the group>]"
+                if len(head) >= 3 and len(head[0]) == 40 and head[2].isdigit():
+                    line = int(head[2])
+        return out
+
+    def ls_tree(self, sha: str, path: str) -> list[str]:
+        """The files under `path` at `sha`, as repository paths. [] when there is none."""
+        proc = self._git("ls-tree", "-r", "--name-only", "-z", sha, "--", path, check=False, timeout=30)
+        if proc.returncode != 0:
+            return []
+        return [f for f in proc.stdout.decode("utf-8", errors="replace").split("\0") if f]
 
     def reader(self, sha: str):
         return lambda path: self.show(sha, path)

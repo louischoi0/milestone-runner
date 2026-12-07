@@ -164,6 +164,9 @@ class MsState:
                                         "run_id": run_id, "session": session, "source": source, "note": note})
             if kind.startswith("session-"):
                 self._session(mkey, kind, session, source, branch, worktree, run_id, note)
+            # A close, or a status the operator set, answers the milestone's alert (store.ms_attention).
+            if kind == "closed" or (kind == "status" and source == "operator"):
+                self.store.ms_attention_clear(mkey, f"{status} ({source})", now())
         return self.view(mkey)
 
     def _session(self, mkey, kind, session, source, branch, worktree, run_id, note) -> None:

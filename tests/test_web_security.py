@@ -37,6 +37,21 @@ class FakeStore:
     def ms_sessions(self, open_only=True):
         return []
 
+    def ms_memo(self, mkey):
+        return None
+
+    def ms_attentions(self, open_only=True):
+        return []
+
+    def ms_attention_put(self, a):
+        pass
+
+    def ms_attention_clear(self, mkey, by, at):
+        return False
+
+    def ms_stamps(self, mkey):
+        return {"opened": None, "landed": None, "closed": None, "stages": {}}
+
 
 def client(api_key=KEY):
     cfg = dataclasses.replace(config_mod.load(), api_key=api_key, web_host="127.0.0.1")
@@ -334,8 +349,22 @@ def test_milestone_page_shows_the_overview_above_work_status():
     assert "What ZZ is" in ov and "<b>no <code>SERIALIZABLE</code>; still</b>" in ov
     assert "Read the rest of this section (2 more)" in ov and "<script>x" not in ov
     assert "workorder-zz.md#L7" in ov and ov.count('class="outline"') == 1
+    assert html.index('id="overview"') < html.index('id="memo"') < html.index('id="work-status"')
+    assert '<div id="memo-view" class="memo-view" hidden></div>' in html          # no memo: nothing shown
+    assert '<form id="memo-form" data-key="ZZ" hidden>' in html and 'id="memo-edit"' in html
+    assert ">Save<" not in html.split('id="memo"')[1].split("</section>")[0]       # icons only
     c.get("/m/ZZ")
     assert ("a" * 40, "v/workorder-zz.md") in shown
+
+    class Store3(Store2):
+        def ms_memo(self, mkey):
+            from datetime import datetime, timezone
+            return {"text": "sort: <b>WAL</b>", "updated_at": datetime(2026, 12, 4, 1, 30, tzinfo=timezone.utc)}
+
+    html = TestClient(create_app(cfg, Store3(), SimpleNamespace(mirror=mirror, state=None), start_sync=False)).get("/m/ZZ").text
+    memo = html.split('id="memo"')[1].split("</section>")[0]
+    assert '<div id="memo-view" class="memo-view">sort: &lt;b&gt;WAL&lt;/b&gt;</div>' in memo
+    assert "sort: &lt;b&gt;WAL&lt;/b&gt;</textarea>" in memo and "2026-12-04 10:30 KST" in memo
 
 
 def test_milestone_page_offers_edit_and_dequeue_for_a_queued_item_and_into_queue_otherwise():

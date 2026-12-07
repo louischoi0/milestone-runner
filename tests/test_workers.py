@@ -59,6 +59,10 @@ class ScriptedExecutor(Executor):
                     await self._emit(run, "text", text=f"MILESTONE {run.mid} closed")
                     run.finished_marker = "closed"
                     await self._set(run, state="idle", outcome="finished: closed")
+                elif arg == "give up":
+                    await self._emit(run, "text", text=f"MILESTONE {run.mid} stopped: no way on")
+                    run.finished_marker = "stopped: no way on"
+                    await self._set(run, state="idle", outcome="finished: stopped: no way on")
                 elif arg == "ask":
                     res = await self._can_use_tool(run)("Bash", {"command": ASK}, None)
                     await self._emit(run, "text", text="allowed" if type(res).__name__.endswith("Allow") else "denied")
@@ -176,11 +180,13 @@ def test_two_queues_run_in_parallel_and_do_not_block_each_other(store):
             assert any(e.get("text") == "MILESTONE WB closed" for e in evs)
             assert len(st.events(b["run_id"])) == len(evs)                      # main stored what the worker sent
 
-            # queue 0's run is stopped by the operator: queue 0 pauses, queue 1 does not
+            # queue 0's run is stopped by the operator: no queue pauses for it (the item was not blocking)
             assert (await main.web.post(f"/api/runs/{a['run_id']}/stop")).status_code == 200
             await until(lambda: st.queue_item(a["id"])["state"] == "stopped", "queue 0's item stopped")
-            assert st.scheduler_paused(0) and not st.scheduler_paused(1)
-            await main.web.post("/m/WD/queue", data={"sid": "ALL"})            # queue 0, paused: it waits
+            assert not st.scheduler_paused(0) and not st.scheduler_paused(1)
+            # the operator pauses queue 0: an item queued there waits, and queue 1 goes on
+            assert (await main.web.post("/api/scheduler", json={"paused": True, "queue": 0})).status_code == 200
+            await main.web.post("/m/WD/queue", data={"sid": "ALL", "blocking": "on"})
             await asyncio.sleep(0.5)
             assert running(st, 0) is None and st.run(c["run_id"])["state"] == "running"
 
@@ -197,7 +203,21 @@ def test_two_queues_run_in_parallel_and_do_not_block_each_other(store):
             # pause and resume are per queue
             assert (await main.web.post("/api/scheduler", json={"paused": False, "queue": 0})).status_code == 200
             d = await until(lambda: running(st, 0), "queue 0 resumes with WD")
-            assert d["mkey"] == "WD"
+            assert d["mkey"] == "WD" and d["blocking"] is True                  # the form's Blocking box
+
+            # WD's session ends with the stopped marker: a blocking item, so queue 0 pauses, through the worker
+            await until(lambda: running(st, 0).get("run_id"), "WD's run is recorded")
+            d = running(st, 0)
+            await main.web.post(f"/api/runs/{d['run_id']}/prompt", json={"text": "give up"})
+            await until(lambda: st.queue_item(d["id"])["state"] == "failed", "WD ends failed")
+            assert st.scheduler_paused(0) and not st.scheduler_paused(1)
+            al = (await main.web.get("/api/attention")).json()["attention"]
+            mine = [x for x in al if x["mkey"] == "WD"]
+            assert mine and mine[0]["kind"] == "stopped" and mine[0]["item"] == d["id"] and mine[0]["queue"] == 0
+            assert "stopped: no way on" in mine[0]["reason"]
+            assert (await main.web.post("/api/attention/WD/clear")).status_code == 200
+            assert (await main.web.post("/api/attention/WD/clear")).status_code == 409
+            assert not [x for x in (await main.web.get("/api/attention")).json()["attention"] if x["mkey"] == "WD"]
         finally:
             await w0.stop(drain_s=3); await w1.stop(drain_s=3)
 

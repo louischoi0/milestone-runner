@@ -548,7 +548,7 @@ def test_a_run_stopped_without_its_marker_still_stops_its_item(world):
     asyncio.run(go())
 
 
-def test_a_next_session_that_cannot_start_fails_the_item_and_pauses_the_queue(world):
+def test_a_next_session_that_cannot_start_fails_the_item(world):
     async def work(s):
         await s.think(30)
     Session.work = work
@@ -920,3 +920,96 @@ def test_an_operator_prompt_during_a_heartbeat_waits_for_its_answer(world):
 
 
 ORIG_ANSWER = Session._answer
+
+
+# -- out of API credit: main key -> fallback key -> subscription ---------------------------------------
+
+class Keys:
+    """Stands in for billing.ApiKey: slot 0 is the main key, slot 1 the fallback (absent unless given)."""
+
+    def __init__(self, fallback=True):
+        self.fallback = fallback
+
+    def status(self):
+        return {"available": True, "problem": None, "fallback": self.fallback}
+
+    def has(self, slot):
+        return slot == 0 or self.fallback
+
+    def env(self, mode, slot=0):
+        if mode != "api":
+            return {"ANTHROPIC_API_KEY": "", "ANTHROPIC_AUTH_TOKEN": ""}
+        assert self.has(slot)
+        return {"ANTHROPIC_API_KEY": ("sk-ant-main" if slot == 0 else "sk-ant-fallback"), "ANTHROPIC_AUTH_TOKEN": ""}
+
+
+def credit_out():
+    return sdk.AssistantMessage(content=[sdk.TextBlock(text="Credit balance is too low")], model="m",
+                                error="billing_error")
+
+
+def key_of(session):
+    return session.options.env["ANTHROPIC_API_KEY"]
+
+
+async def out_of_credit(s):
+    await s.tool("t1", "ls")
+    await s.out.put(credit_out())
+    await s.out.put(result(error=True))
+    await s.think(30)
+
+
+def test_out_of_credit_the_work_moves_from_the_main_key_to_the_fallback_then_to_the_subscription(world):
+    Session.work = out_of_credit
+
+    async def go():
+        ex = world()
+        ex.apikey = Keys(fallback=True)
+        run = await ex.start(mkey="ZZ", mid="ZZ", sid=ALL_STAGES, order_path="o.md", auto_gate=True, billing="api")
+        await until(lambda: run.successor is not None)
+        assert run.state == "stopped" and "main API key's credit is used up" in run.outcome
+        second = ex.runs[run.successor]
+        assert (second.billing, second.key_slot, second.handoff_reason) == ("api", 1, "billing")
+        assert second.generation == run.generation
+        await until(lambda: second.successor is not None)
+        third = ex.runs[second.successor]
+        assert (third.billing, third.key_slot) == ("subscription", 0)
+        await until(lambda: len(Session.made) >= 5 and Session.made[-1].queries)
+        # each new session first resumes the old one, on its own credential, for the handoff
+        assert [key_of(x) for x in Session.made] == ["sk-ant-main", "sk-ant-fallback", "sk-ant-fallback", "", ""]
+        assert Session.made[1].options.resume and Session.made[3].options.resume
+        assert "used up" in Session.made[1].queries[0][1]
+        assert Session.resumed_handoff in Session.made[-1].queries[0][1]
+        await asyncio.sleep(0.3)
+        assert third.successor is None
+        await end(ex)
+    asyncio.run(go())
+
+
+def test_out_of_credit_without_a_fallback_key_the_work_moves_to_the_subscription(world):
+    Session.work = out_of_credit
+
+    async def go():
+        ex = world()
+        ex.apikey = Keys(fallback=False)
+        run = await ex.start(mkey="ZZ", mid="ZZ", sid=ALL_STAGES, order_path="o.md", auto_gate=True, billing="api")
+        await until(lambda: run.successor is not None)
+        succ = ex.runs[run.successor]
+        assert (succ.billing, succ.key_slot) == ("subscription", 0)
+        assert any("runs on the subscription" in n for n in notes(run))
+        await end(ex)
+    asyncio.run(go())
+
+
+def test_a_billing_error_on_the_subscription_hands_nothing_off(world):
+    Session.work = out_of_credit
+
+    async def go():
+        ex = world()
+        ex.apikey = Keys()
+        run = await start(ex, auto_gate=False)
+        await until(lambda: run.errors >= 1)
+        await asyncio.sleep(0.3)
+        assert run.successor is None and not run.credit_out and run.billing == "subscription"
+        await end(ex)
+    asyncio.run(go())

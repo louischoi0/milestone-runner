@@ -69,6 +69,7 @@ HANDOFF_WHY = {
     "requeue": "The operator has put this milestone back in the work queue.",
     "rotation": "This session reached the runner's time limit per session.",
     "stage": "This session's stage has landed, and the runner runs each stage in its own session.",
+    "billing": "The API credit this session ran on is used up, so the work goes on under another credential.",
 }
 HANDOFF_PROMPT = (
     "{why} A new session will take the work over from "
@@ -121,6 +122,7 @@ HEARTBEAT_RUNNING_PROMPT = (
 PROGRESS_LINE = re.compile(r"(?m)^[\s`*_>-]*PROGRESS\s*\[(" + "|".join(PROGRESS_TAGS) + r")\]\s*(.+?)[`*_\s]*$")
 NO_CHANGE = re.compile(r"^[\s`*_]*NO CHANGE[.\s`*_]*$")
 HANDOFF_SETTLE_S = 20.0         # a turn ended without the handoff: this long for the next turn to begin
+INTERRUPT_SETTLE_S = 15.0       # "interrupt and say": this long for the interrupted turn to end before the prompt
 HANDOFF_TURN_MIN_S = 600.0      # the handoff's least time, whatever waiting came before it
 HANDOFF_MIN_CHARS = 200         # less text than this is no handoff: it is taken by resuming the session
 HANDOFF_MAX_TURNS = 15
@@ -210,6 +212,8 @@ class Run:
     handoff_reason: str = "requeue"          # why the old session hands off: HANDOFF_WHY
     handoff_text: str = ""                   # the handoff, when the old session already wrote it
     note: str = ""                           # the operator's note this run was started with
+    project: Optional[str] = None            # the project's key; None = the first project (the configured clone)
+    repo: Optional[dict] = None              # the project's repositories as main describes them (projects.describe)
     generation: int = 0                      # sessions before this one on the same stage (handoffs at the limit)
     session_id: Optional[str] = None
     state: str = "starting"
@@ -219,6 +223,8 @@ class Run:
     errors: int = 0
     auto_gate: bool = False
     billing: str = "subscription"        # subscription | api (runner/billing.py)
+    key_slot: int = 0                    # api: 0 the main key, 1 the fallback key
+    credit_out: bool = False             # the CLI reported billing_error: hand off on the next credential
     model: Optional[str] = None          # asked for; None = the CLI's default
     model_used: Optional[str] = None     # what the session reported at its start
     auto_continues: int = 0
@@ -262,10 +268,11 @@ class Run:
     def summary(self) -> dict:
         return {
             "id": self.id, "mkey": self.mkey, "mid": self.mid, "sid": self.sid, "branch": self.branch,
-            "queue": self.queue,
+            "queue": self.queue, "project": self.project,
             "worktree": self.worktree, "session_id": self.session_id, "state": self.state,
             "outcome": self.outcome, "cost": self.cost, "turns": self.turns, "errors": self.errors,
-            "auto_gate": self.auto_gate, "billing": self.billing, "auto_continues": self.auto_continues,
+            "auto_gate": self.auto_gate, "billing": self.billing, "key_slot": self.key_slot,
+            "auto_continues": self.auto_continues,
             "model": self.model, "model_used": self.model_used,
             "finished_marker": self.finished_marker,
             "started_at": self.started_at.isoformat(), "ended_at": self.ended_at and self.ended_at.isoformat(),
@@ -339,6 +346,19 @@ def span_words(seconds: float) -> str:
 NOTE_TAGS_TXT = ("Start every progress note you write (`msync <id> note`, a Stage log line) with exactly one tag, always in "
                  "English and lower case: [implemented] [improved] [measured] [benchmark] [experiment] [poc] [error] "
                  "[hypothesis] [verified] [refuted] [discarded] [opened] [paused] [stopped], whatever language the note is in (docs/rules/rule-workflow-mode.md, Note tags).")
+
+
+def repos_text(repo: dict, dev: str) -> str:
+    """For a session of a project other than the first: which branch stands for `dev` in the rules, and
+    where the project's other repositories are."""
+    lines = [f"\nThis project's integration branch is `{dev}`"
+             + ("" if dev == "dev" else ": read `dev` in the rules above as that branch") + "."]
+    subs = [r for r in repo.get("subs") or [] if r.get("name")]
+    if subs:
+        lines.append("The project's other repositories: " + "; ".join(
+            f"{r['name']} ({r.get('url')})" + (f" at `{r['dir']}` on the main server" if r.get("dir") else "")
+            for r in subs) + ".")
+    return "\n".join(lines)
 
 
 def build_prompt(mid: str, sid: str, order_path: str, worktree: str, branch: str, note: str,
@@ -472,63 +492,99 @@ class Executor:
     def active_runs(self) -> list[Run]:
         return [r for r in self.runs.values() if r.state in ACTIVE_STATES]
 
-    def active_for(self, mkey: str) -> Optional[Run]:
-        """A milestone has one worktree, so at most one session per milestone."""
+    def active_for(self, mkey: str, project: Optional[str] = None) -> Optional[Run]:
+        """A milestone has one worktree, so at most one session per milestone (of one project: two projects
+        may name a milestone alike)."""
         for r in self.active_runs():
-            if r.mkey == mkey:
+            if r.mkey == mkey and (getattr(r, "project", None) or None) == (project or None):
                 return r
         return None
 
     # -- worktree ------------------------------------------------------------
 
-    def _git(self, *args: str, cwd: Optional[Path] = None) -> subprocess.CompletedProcess:
+    def _git(self, *args: str, cwd: Optional[Path] = None, timeout: int = 600) -> subprocess.CompletedProcess:
         return subprocess.run(["git", *args], cwd=str(cwd or self.ckdbs), capture_output=True, text=True,
-                              timeout=600)
+                              timeout=timeout)
 
-    def pick_base(self) -> str:
+    def repo_dir(self, repo: Optional[dict]) -> tuple[Path, str]:
+        """Where a project's main repository is on this host, and the branch its work starts from.
+
+        The first project (no `repo`, or `first`) is the worker's configured clone and `dev`, as before
+        projects. Another project's: RUNNER_REPO_DIR_<KEY> when set; else the directory main has for it,
+        when that is a clone on this host too; else ~/workspaces/<name>; else a clone the worker keeps
+        itself under RUNNER_REPOS_DIR (~/bench-runs/orchestration/repos), made from the URL on first use."""
+        if not repo or repo.get("first") or not repo.get("main"):
+            return self.ckdbs, "dev"
+        main, key = repo["main"], str(repo.get("project") or "")
+        branch = main.get("branch") or "dev"
+        named = os.environ.get("RUNNER_REPO_DIR_" + re.sub(r"[^A-Za-z0-9]", "_", key).upper())
+        for cand in (named, main.get("dir"), str(Path.home() / "workspaces" / str(main.get("name") or ""))):
+            if cand and (Path(cand) / ".git").exists():
+                return Path(cand), branch
+        if named:
+            raise RuntimeError(f"RUNNER_REPO_DIR for project {key} names {named}, which is not a git clone")
+        url = str(main.get("url") or "")
+        if not re.fullmatch(r"(?:https://|ssh://|git@)[A-Za-z0-9@:._~/-]+", url) or ".." in url:
+            raise RuntimeError(f"project {key}: its main repository has no clone on this host and no usable URL")
+        root = Path(os.environ.get("RUNNER_REPOS_DIR") or Path.home() / "bench-runs" / "orchestration" / "repos")
+        dest = root / key / re.sub(r"[^A-Za-z0-9._-]", "-", str(main.get("name") or "repo"))
+        if not (dest / ".git").exists():
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            p = subprocess.run(["git", "clone", "-q", "--", url, str(dest)], capture_output=True, text=True,
+                               timeout=1800, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+            if p.returncode != 0:
+                raise RuntimeError(f"project {key}: git clone of its main repository failed: {p.stderr.strip()[:300]}")
+        return dest, branch
+
+    def pick_base(self, base: Optional[Path] = None, dev: str = "dev") -> str:
         """The newer of origin/dev and the local dev: a descendant wins; when they
-        have diverged, the later committer date wins. Falls back to origin/dev."""
-        if self._git("rev-parse", "--verify", "-q", "refs/heads/dev").returncode != 0:
-            return "origin/dev"
-        if self._git("merge-base", "--is-ancestor", "origin/dev", "refs/heads/dev").returncode == 0:
-            return "dev"
-        if self._git("merge-base", "--is-ancestor", "refs/heads/dev", "origin/dev").returncode == 0:
-            return "origin/dev"
+        have diverged, the later committer date wins. Falls back to origin/dev.
+        (`dev` is the project's branch: dev for the first project.)"""
+        git = lambda *a: self._git(*a, cwd=base)
+        if git("rev-parse", "--verify", "-q", f"refs/heads/{dev}").returncode != 0:
+            return f"origin/{dev}"
+        if git("merge-base", "--is-ancestor", f"origin/{dev}", f"refs/heads/{dev}").returncode == 0:
+            return dev
+        if git("merge-base", "--is-ancestor", f"refs/heads/{dev}", f"origin/{dev}").returncode == 0:
+            return f"origin/{dev}"
         def ts(ref: str) -> int:
-            r = self._git("log", "-1", "--format=%ct", ref)
+            r = git("log", "-1", "--format=%ct", ref)
             return int(r.stdout.strip() or 0) if r.returncode == 0 else 0
-        return "dev" if ts("refs/heads/dev") > ts("origin/dev") else "origin/dev"
+        return dev if ts(f"refs/heads/{dev}") > ts(f"origin/{dev}") else f"origin/{dev}"
 
-    def prepare_worktree(self, mid: str) -> tuple[str, Path]:
-        """Workers on one host share one ckdbs clone: their fetches and
+    def prepare_worktree(self, mid: str, base: Optional[Path] = None, dev: str = "dev") -> tuple[str, Path]:
+        """Workers on one host share one clone of a repository: their fetches and
         worktree adds take turns (a flock on a file in the clone's git dir)."""
+        base = Path(base) if base is not None else self.ckdbs
         branch = f"wf-{mid.lower()}"
-        wt = self.ckdbs / ".claude" / "worktrees" / branch
+        wt = base / ".claude" / "worktrees" / branch
         if (wt / ".git").exists():
             return branch, wt
         import fcntl
-        gd = self._git("rev-parse", "--git-common-dir")
-        lock = (self.ckdbs / gd.stdout.strip()) / "runner-prepare.lock" if gd.returncode == 0 else None
+        gd = self._git("rev-parse", "--git-common-dir", cwd=base)
+        lock = (base / gd.stdout.strip()) / "runner-prepare.lock" if gd.returncode == 0 else None
         with open(lock, "a") if lock else open(os.devnull, "a") as lf:
             if lock:
                 fcntl.flock(lf, fcntl.LOCK_EX)
-            return self._prepare_worktree_locked(branch, wt)
+            return self._prepare_worktree_locked(branch, wt, base, dev)
 
-    def _prepare_worktree_locked(self, branch: str, wt: Path) -> tuple[str, Path]:
+    def _prepare_worktree_locked(self, branch: str, wt: Path, base: Optional[Path] = None,
+                                 dev: str = "dev") -> tuple[str, Path]:
         if (wt / ".git").exists():
             return branch, wt
-        f = self._git("fetch", "-q", "origin", "dev")
+        git = lambda *a: self._git(*a, cwd=base)
+        f = git("fetch", "-q", "origin", dev)
         if f.returncode != 0:
-            raise RuntimeError(f"git fetch origin dev failed: {f.stderr.strip()}")
-        local = self._git("rev-parse", "--verify", "-q", f"refs/heads/{branch}").returncode == 0
-        remote = self._git("ls-remote", "--exit-code", "--heads", "origin", branch).returncode == 0
+            raise RuntimeError(f"git fetch origin {dev} failed: {f.stderr.strip()}")
+        local = git("rev-parse", "--verify", "-q", f"refs/heads/{branch}").returncode == 0
+        remote = git("ls-remote", "--exit-code", "--heads", "origin", branch).returncode == 0
         if local:
-            p = self._git("worktree", "add", str(wt), branch)
+            p = git("worktree", "add", str(wt), branch)
         elif remote:
-            self._git("fetch", "-q", "origin", f"{branch}:{branch}")
-            p = self._git("worktree", "add", str(wt), branch)
+            git("fetch", "-q", "origin", f"{branch}:{branch}")
+            p = git("worktree", "add", str(wt), branch)
         else:
-            p = self._git("worktree", "add", "-b", branch, str(wt), self.pick_base())
+            p = git("worktree", "add", "-b", branch, str(wt), self.pick_base(base, dev))
         if p.returncode != 0:
             raise RuntimeError(f"git worktree add failed: {p.stderr.strip()}")
         return branch, wt
@@ -540,16 +596,23 @@ class Executor:
                     auto_gate: bool = False,
                     model: Optional[str] = None, billing: Optional[str] = None,
                     queue: Optional[int] = None, handoff_text: str = "", handoff_reason: str = "requeue",
-                    generation: int = 0) -> Run:
+                    generation: int = 0, key_slot: int = 0, repo: Optional[dict] = None) -> Run:
+        """`repo`: the project's repositories (projects.describe); None = the first project."""
         if queue is not None and int(queue) != self.queue:
             raise RuntimeError(f"this executor runs queue {self.queue}, not queue {queue}")
         model = check_model(model)
-        billing = self.check_billing(billing)
-        busy = self.active_for(mkey)
+        # The fallback key is chosen only by the credit hand-off (_next_credential), which checked it.
+        billing = self.check_billing(billing) if not key_slot else billing
+        project = (repo or {}).get("project") if repo and not repo.get("first") else None
+        busy = self.active_for(mkey, project)
         if busy is not None:
             raise RuntimeError(f"run {busy.id} is already active on {mkey}; its worktree takes one session at a time")
         await asyncio.to_thread(self._init_ids)
-        branch, wt = await asyncio.to_thread(self.prepare_worktree, mid)
+        if project:
+            base, dev = await asyncio.to_thread(self.repo_dir, repo)
+            branch, wt = await asyncio.to_thread(self.prepare_worktree, mid, base, dev)
+        else:
+            branch, wt = await asyncio.to_thread(self.prepare_worktree, mid)
         run_id = await self._new_run_id()
         if resume_of:
             prompt = note.strip() or RESUME_DEFAULT
@@ -558,21 +621,24 @@ class Executor:
                 prompt += "\n" + budget_text(self.limits)
         else:
             prompt = build_prompt(mid, sid, order_path, str(wt), branch, note, auto_gate, run_id, self.limits)
-        run = Run(id=run_id, queue=self.queue, auto_gate=auto_gate, billing=billing, model=model, mkey=mkey, mid=mid, sid=sid, order_path=order_path,
+            if project:
+                prompt += repos_text(repo, dev)
+        run = Run(id=run_id, queue=self.queue, project=project, repo=repo if project else None, auto_gate=auto_gate, billing=billing, model=model, mkey=mkey, mid=mid, sid=sid, order_path=order_path,
                   branch=branch, worktree=str(wt), prompt=prompt, started_at=datetime.now(timezone.utc),
                   resumed_from=resume_of["id"] if resume_of else None,
                   resume_session=resume_of["session_id"] if resume_of else None,
                   handoff_from=handoff_of["id"] if handoff_of and not resume_of else None,
                   handoff_session=handoff_of["session_id"] if handoff_of and not resume_of else None,
                   handoff_text=handoff_text if handoff_of and not resume_of else "",
-                  handoff_reason=handoff_reason, note=note, generation=generation)
+                  handoff_reason=handoff_reason, note=note, generation=generation,
+                  key_slot=key_slot if billing == "api" else 0)
         run.commands = asyncio.Queue()
         run.poke = asyncio.Event()
         await asyncio.to_thread(self.store.run_insert, {
             "id": run.id, "mkey": mkey, "sid": sid, "branch": branch, "worktree": str(wt), "prompt": prompt,
             "session_id": run.resume_session, "resumed_from": run.resumed_from or run.handoff_from,
             "started_at": run.started_at,
-            "state": run.state, "auto_gate": auto_gate, "queue": self.queue})
+            "state": run.state, "auto_gate": auto_gate, "queue": self.queue, "project": project})
         await asyncio.to_thread(self.store.run_set_model, run.id, model)
         self.runs[run.id] = run
         run.task = asyncio.create_task(self._main(run), name=f"run-{run.id}")
@@ -588,10 +654,12 @@ class Executor:
             raise RuntimeError(f"run is {run.state}")
         await run.commands.put(("prompt", text))
 
-    async def interrupt(self, run: Run) -> None:
+    async def interrupt(self, run: Run, then: Optional[str] = None) -> None:
+        """Interrupts the running turn. `then` is the operator's "interrupt and say": a prompt the session
+        gets once the interrupted turn has ended; with no turn running it is a plain prompt."""
         if run.state not in ACTIVE_STATES:
             raise RuntimeError(f"run is {run.state}")
-        await run.commands.put(("interrupt", None))
+        await run.commands.put(("interrupt", then or None))
 
     async def stop(self, run: Run) -> None:
         if run.state not in ACTIVE_STATES:
@@ -697,6 +765,8 @@ class Executor:
     def _options(self, run: Run, *, resume: Optional[str] = None, max_turns: Optional[int] = None):
         from claude_agent_sdk import ClaudeAgentOptions
         env = {"RUNNER_RUN_ID": str(run.id), "GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never"}
+        if run.project:
+            env["RUNNER_PROJECT"] = run.project     # msync names the project its milestone is of
         env.update(self.extra_env)
         env.update(self._credential_env(run))
         return ClaudeAgentOptions(
@@ -772,7 +842,7 @@ class Executor:
         from .billing import ApiKey
         key = self.apikey or ApiKey(Path("/nonexistent"))
         try:
-            return key.env(run.billing)
+            return key.env(run.billing, run.key_slot)
         except ValueError as e:
             # Never leave a queue stuck on a missing key: fall back to the plan's usage and say so.
             log.warning("run %s: %s; using the subscription", run.id, e)
@@ -851,6 +921,9 @@ class Executor:
                 run.errors += 1
                 run.last_error = str(msg.error)
                 await self._emit(run, "error", text=str(msg.error))
+                if msg.error == "billing_error" and run.billing == "api" and not run.credit_out:
+                    run.credit_out = True       # _main closes the session; _hand_over picks the next credential
+                    self._poke(run)
             for b in msg.content:
                 if isinstance(b, TextBlock):
                     if not msg.parent_tool_use_id and run.rotate == "asked":
@@ -1033,6 +1106,8 @@ class Executor:
         await client.query(HEARTBEAT_PROMPT)
 
     def _why_words(self, run: Run) -> str:
+        if run.rotate_why == "billing":
+            return f"the {'fallback' if run.key_slot else 'main'} API key's credit is used up"
         if run.rotate_why == "stage":
             return f"stage {run.stage_done} landed"
         return f"session limit {span_words(self.limits.session_max_s)}"
@@ -1108,10 +1183,24 @@ class Executor:
                 await self._note(run, "this session wrote no handoff: the next run asks it again, by resuming it")
         return run.rotate in ("written", "failed")
 
+    def _next_credential(self, run: Run) -> tuple[str, int]:
+        """(billing, key slot) for the session after this one. Out of credit:
+        main key -> fallback key (if its file is usable) -> subscription."""
+        if run.rotate_why != "billing":
+            return run.billing, run.key_slot
+        if run.billing == "api" and run.key_slot == 0 and self.apikey is not None and self.apikey.has(1):
+            return "api", 1
+        return "subscription", 0
+
     async def _hand_over(self, run: Run) -> None:
         """The session is closed and its run ended: the next session starts,
         with the handoff this one wrote, or, without one, by asking this
-        session for it again (resumed, read only)."""
+        session for it again (resumed, read only; after a credit hand-off it
+        is resumed on the next credential, since the old one has none left)."""
+        billing, slot = self._next_credential(run)
+        if run.rotate_why == "billing":
+            await self._note(run, "API credit used up: the next session runs on "
+                                  + ("the fallback API key" if billing == "api" else "the subscription"))
         note = run.note
         if run.carry:
             note = (note.strip() + "\n" if note.strip() else "") + (
@@ -1121,8 +1210,11 @@ class Executor:
             succ = await self.start(mkey=run.mkey, mid=run.mid, sid=run.sid, order_path=run.order_path, note=note,
                                     handoff_of={"id": run.id, "session_id": run.session_id},
                                     handoff_text=run.handoff_text, handoff_reason=run.rotate_why,
-                                    auto_gate=run.auto_gate, model=run.model, billing=run.billing,
-                                    generation=0 if run.rotate_why == "stage" else run.generation + 1)
+                                    auto_gate=run.auto_gate, model=run.model, billing=billing, key_slot=slot,
+                                    repo=run.repo,
+                                    generation=(0 if run.rotate_why == "stage" else
+                                                run.generation if run.rotate_why == "billing" else
+                                                run.generation + 1))
         except Exception as e:
             log.exception("run %s: the next session could not start", run.id)
             run.errors += 1
@@ -1167,6 +1259,13 @@ class Executor:
                 rd = asyncio.create_task(reader())
                 mark = time.monotonic() + self.limits.session_max_s
                 while True:
+                    if run.credit_out:
+                        # Out of credit: this session can write no handoff; the next one, on the next
+                        # credential, asks it for one by resuming it (_take_handoff).
+                        run.rotate_why, handed = "billing", True
+                        await self._note(run, "API credit used up (billing_error): the session is closed")
+                        rd.cancel()
+                        break
                     if await self._rotation(run, client, mark):
                         handed = True
                         rd.cancel()
@@ -1262,12 +1361,23 @@ class Executor:
                         await self._set(run, state="running", outcome=None)
                         await client.query(arg)
                     elif cmd == "interrupt":
+                        if arg and not run.turn_open:       # nothing runs to cut: the word is a prompt
+                            await run.commands.put(("prompt", arg))
+                            continue
                         await self._emit(run, "operator", text="(interrupt)")
                         for a in run.approvals.values():
                             if a.answer is None and not a.future.done():
                                 a.answer = "deny"
                                 a.future.set_result((False, "interrupted by the operator"))
                         await client.interrupt()
+                        if arg:
+                            # "Interrupt and say": the prompt starts the next turn, so it waits for the cut
+                            # turn's end (the reader sees it). Sent before that, the cut turn's end would
+                            # be read as the new turn's and the run would show `interrupted` while it works.
+                            end_by = time.monotonic() + INTERRUPT_SETTLE_S
+                            while run.turn_open and not rd.done() and time.monotonic() < end_by:
+                                await asyncio.sleep(0.02)
+                            await run.commands.put(("prompt", arg))
                     elif cmd == "stop":
                         await self._emit(run, "operator", text="(stop)")
                         for a in run.approvals.values():

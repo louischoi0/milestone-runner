@@ -87,9 +87,41 @@ SCHEMA: dict[str, str] = {
     # What a stage-log entry of a work order says about the engine, summarised in English; one row per entry text
     # (hash). A cell is 16..4096 bytes wide and a row at most 8115.
     "work_summary": "id int64, mkey varchar(16), entry varchar(160), hash varchar(16), at timestamp, items varchar(3800)",
+    # The operator's memo on a milestone (the milestone page, under the Overview): for the operator's own
+    # sorting and notes. id = mkey_id(mkey); cleared by writing '', never deleted (a deleted key is not
+    # inserted again before a PURGE). No session, flow or assistant reads it.
+    "ms_memo": "id int64, mkey varchar(16), text varchar(3200), updated_at timestamp",
+    # A milestone that asks for the operator's word: its queue item ended failed (its session wrote the
+    # `stopped` marker, or its run failed). One row a milestone, id = mkey_id(mkey); a later one replaces it.
+    # Kept on the milestone only: the queue goes on (scheduler.py), and the pages show it as an alert until
+    # the operator answers it (queues the milestone again, sets its status, or dismisses it): cleared_at.
+    "ms_attention": "id int64, mkey varchar(16), at timestamp, state varchar(16), run_id int64 NULL, "
+                    "item int64 NULL, queue varchar(16) NULL, reason varchar(1024), cleared_at timestamp NULL, "
+                    "cleared_by varchar(64) NULL",
     "chat_msg": "id int64, role varchar(16), text varchar(3200), text2 varchar(3200) NULL, model varchar(32) NULL, "
                 "state varchar(16), created_at timestamp, actions varchar(1400) NULL",
+    # Projects (runner/projects.py): what the runner works on. One row a project, a repository of it (role
+    # main | sub) and a skill of a repository. These tables are the whole store's; a project's own milestones,
+    # status and history are in tables of its own (PROJECT_TABLES, ProjectStore). slot: 0 = the project whose
+    # tables carry no prefix (the one the runner had before projects), n = prefix p<n>_.
+    # autopilot: off | on | done; ap_every: seconds between two ticks; ap_note: how the last tick ended.
+    "project": "id int64, key varchar(16), name varchar(128), slot int32, created_at timestamp, "
+               "goal varchar(3200), autopilot varchar(16), ap_model varchar(32) NULL, ap_every int32, "
+               "ap_note varchar(1024) NULL, ap_tick_at timestamp NULL, updated_at timestamp",
+    "repo": "id int64, project varchar(16), role varchar(16), name varchar(64), url varchar(512), "
+            "branch varchar(64), local_dir varchar(512) NULL, scan_at timestamp NULL, "
+            "scan_error varchar(512) NULL, added_at timestamp",
+    # source: repo (found in the repository: .claude/skills/<name>/SKILL.md, .claude/commands/<name>.md) |
+    # manual (written on the Repos page; its file is under the runner's data directory). path: the file.
+    "skill": "id int64, project varchar(16), repo int64, name varchar(64), kind varchar(16), "
+             "descr varchar(1024), source varchar(16), path varchar(512), enabled bool, updated_at timestamp",
+    "setting": "id int64, name varchar(32), val varchar(512), updated_at timestamp",
 }
+# A project's own tables: the index of its main repository and its milestones' status and history. The first
+# project's carry no prefix (the rows the runner had before projects); another's are p<slot>_<table>.
+PROJECT_TABLES = ("parse_run", "milestone", "stage", "item", "issue", "text_chunk", "ms_state", "ms_event",
+                  "ms_session", "ms_attention", "ms_memo", "work_summary")
+GLOBAL_TABLES = ("project", "repo", "skill", "setting")
 # Columns added to live tables later: a spare slot each (SPARE 8), nullable,
 # a string at most varchar(16) (sql.md, ALTER TABLE ... ADD COLUMN).
 ADDED_COLUMNS = [
@@ -107,6 +139,14 @@ ADDED_COLUMNS = [
     # Which queue's worker ran a run; NULL = queue 0. A session lives on its
     # worker's host, so a resume or a handoff goes back to the same worker.
     ("run", "worker", "varchar(16) NULL"),
+    # "on": when this item ends asking for the operator (failed or stopped), its queue pauses, as every
+    # item did before 2026-12-05. NULL = off: the milestone is flagged (ms_attention) and the next item starts.
+    ("queue_item", "blocking", "varchar(16) NULL"),
+    # Which project a queue item, a run and a message of the assistant's conversation belong to (the
+    # project's key); NULL = the first project, so the rows written before projects stay its own.
+    ("queue_item", "project", "varchar(16) NULL"),
+    ("run", "project", "varchar(16) NULL"),
+    ("chat_msg", "project", "varchar(16) NULL"),
 ]
 SNAPSHOT_TABLES = ("milestone", "stage", "item", "issue", "text_chunk")
 
@@ -267,6 +307,13 @@ def _with_queue(rows: list[dict], col: str = "queue") -> list[dict]:
     return rows
 
 
+def _with_blocking(rows: list[dict]) -> list[dict]:
+    """A queue item's `blocking` as a bool (stored "on" or NULL)."""
+    for r in rows:
+        r["blocking"] = r.get("blocking") in ("on", True)
+    return rows
+
+
 def _decode(fields: list[dict], raw_rows: list[list[Optional[bytes]]]) -> list[dict[str, Any]]:
     out = []
     for raw in raw_rows:
@@ -350,6 +397,7 @@ class Store:
 
     RUN_TABLES = ("run", "event", "approval", "queue_item", "scheduler", "ms_state", "ms_event", "ms_session",
                   "chat_msg", "work_summary")
+    SPARE_TABLES = RUN_TABLES + ("ms_attention",) + GLOBAL_TABLES      # made with room for ADD COLUMN later
 
     def ensure_schema(self) -> list[str]:
         have = self.tables()
@@ -367,7 +415,7 @@ class Store:
                             have.discard(t)
         for name, cols in SCHEMA.items():
             if name not in have:
-                spare = " SPARE 8" if name in self.RUN_TABLES else ""   # room for ADD COLUMN later
+                spare = " SPARE 8" if name in self.SPARE_TABLES else ""   # room for ADD COLUMN later
                 self.execute(f"CREATE TABLE {name} ({cols}) BTREE{spare}")
                 made.append(name)
         for table, col, ddl in ADDED_COLUMNS:       # columns added after a table was made
@@ -615,6 +663,8 @@ class Store:
              p_bool(bool(r.get("auto_gate")))])
         if r.get("queue"):
             self.run_update(r["id"], worker=r["queue"])
+        if r.get("project"):
+            self.run_update(r["id"], project=r["project"])
 
     def run_set_model(self, run_id: int, model: Optional[str], used: Optional[str] = None) -> None:
         self.execute("UPDATE run SET model = ?, model_used = ? WHERE id = ?",
@@ -624,7 +674,7 @@ class Store:
         enc = {"session_id": p_text, "state": p_text, "outcome": lambda v: p_text(None if v is None else fit(v, 700)),
                "ended_at": p_ts, "cost": p_dec, "turns": lambda v: p_int(v, kwp.T_INT32),
                "events": p_int, "errors": lambda v: p_int(v, kwp.T_INT32), "auto_gate": p_bool,
-               "model": p_text, "model_used": p_text, "worker": _p_queue}
+               "model": p_text, "model_used": p_text, "worker": _p_queue, "project": p_text}
         cols = [k for k in f if k in enc]
         if not cols:
             return
@@ -697,6 +747,9 @@ class Store:
     def chat_messages(self) -> list[dict]:
         return self._chat_join(self.query("SELECT * FROM chat_msg ORDER BY id"))
 
+    def chat_set_project(self, mid: int, project: Optional[str]) -> None:
+        self.execute("UPDATE chat_msg SET project = ? WHERE id = ?", [p_text(project), p_int(mid)])
+
     def work_summaries(self, mkey: str) -> list[dict]:
         rows = self.query("SELECT * FROM work_summary WHERE mkey = ? ORDER BY id", [p_text(mkey)])
         for r in rows:
@@ -736,7 +789,7 @@ class Store:
             self.execute("UPDATE chat_msg SET " + ", ".join(sets) + " WHERE id = ?", [*params, p_int(mid)])
 
     def chat_clear(self) -> int:
-        ids = [r["id"] for r in self.query("SELECT id FROM chat_msg")]
+        ids = [r["id"] for r in self.chat_messages()]
         for i in ids:
             self.execute("DELETE FROM chat_msg WHERE id = ?", [p_int(i)])
         return len(ids)
@@ -753,10 +806,14 @@ class Store:
                       p_ts(q["added_at"]), p_ts(None), p_ts(None), p_text(None)])
         if q.get("queue"):
             self.queue_update(q["id"], queue=q["queue"])
+        if q.get("blocking"):
+            self.queue_update(q["id"], blocking=True)
+        if q.get("project"):
+            self.queue_update(q["id"], project=q["project"])
 
     def queue_update(self, qid: int, **f) -> None:
         nul = lambda v: (kwp.T_INT64, 0, None) if v is None else p_int(v)
-        enc = {"queue": _p_queue, "model": p_text, "billing": p_text, "resume_mode": p_text, "note": lambda v: p_text(fit(v or "", 3000)), "auto_gate": p_bool,
+        enc = {"queue": _p_queue, "project": p_text, "blocking": lambda v: p_text("on" if v else None), "model": p_text, "billing": p_text, "resume_mode": p_text, "note": lambda v: p_text(fit(v or "", 3000)), "auto_gate": p_bool,
                "state": p_text, "position": p_int, "run_id": nul, "resume_of": nul, "started_at": p_ts,
                "ended_at": p_ts, "outcome": lambda v: p_text(None if v is None else fit(v, 700))}
         cols = [k for k in f if k in enc]
@@ -766,12 +823,12 @@ class Store:
 
     def queue_items(self, states: Optional[tuple] = None, queue: Optional[int] = None) -> list[dict]:
         """Items in position order; `queue` keeps one queue's items only."""
-        rows = _with_queue(self.query("SELECT * FROM queue_item ORDER BY position, id"))
+        rows = _with_blocking(_with_queue(self.query("SELECT * FROM queue_item ORDER BY position, id")))
         return [r for r in rows if (states is None or r["state"] in states)
                 and (queue is None or r["queue"] == queue)]
 
     def queue_item(self, qid: int) -> Optional[dict]:
-        rows = _with_queue(self.query("SELECT * FROM queue_item WHERE id = ?", [p_int(qid)]))
+        rows = _with_blocking(_with_queue(self.query("SELECT * FROM queue_item WHERE id = ?", [p_int(qid)])))
         return rows[0] if rows else None
 
     def queue_delete(self, qid: int) -> None:
@@ -830,6 +887,73 @@ class Store:
                               [p_text(mkey)])
         return self.query(f"SELECT * FROM ms_event ORDER BY id DESC LIMIT {int(limit)}")
 
+    def ms_memo(self, mkey: str) -> Optional[dict]:
+        rows = self.query("SELECT text, updated_at FROM ms_memo WHERE id = ?", [p_int(mkey_id(mkey))])
+        return rows[0] if rows else None
+
+    def ms_memo_put(self, mkey: str, text: str, at: datetime) -> None:
+        vals = [p_text(fit(text, 3200)), p_ts(at)]
+        if self.ms_memo(mkey) is None:
+            self.execute("INSERT INTO ms_memo (id, mkey, text, updated_at) VALUES (?, ?, ?, ?)",
+                         [p_int(mkey_id(mkey)), p_text(mkey), *vals])
+        else:
+            self.execute("UPDATE ms_memo SET text = ?, updated_at = ? WHERE id = ?", [*vals, p_int(mkey_id(mkey))])
+
+    # -- milestones that ask for the operator (the pages' alert) -------------
+
+    def ms_attention(self, mkey: str) -> Optional[dict]:
+        rows = _with_queue(self.query("SELECT * FROM ms_attention WHERE id = ?", [p_int(mkey_id(mkey))]))
+        return rows[0] if rows else None
+
+    def ms_attentions(self, open_only: bool = True) -> list[dict]:
+        """The alerts, newest first; `open_only` leaves out the ones the operator has answered."""
+        rows = _with_queue(self.query("SELECT * FROM ms_attention ORDER BY id"))
+        rows = [r for r in rows if not open_only or r["cleared_at"] is None]
+        rows.sort(key=lambda r: r["at"], reverse=True)
+        return rows
+
+    def ms_attention_put(self, a: dict) -> None:
+        """Raises the alert of a milestone; one row a milestone, so a new one takes the old one's place."""
+        nul = lambda v: (kwp.T_INT64, 0, None) if v is None else p_int(v)
+        vals = [p_ts(a["at"]), p_text(a["state"]), nul(a.get("run_id")), nul(a.get("item")),
+                _p_queue(a.get("queue")), p_text(fit(a.get("reason") or "", 1000)), p_ts(None), p_text(None)]
+        if self.query("SELECT id FROM ms_attention WHERE id = ?", [p_int(mkey_id(a["mkey"]))]):
+            self.execute("UPDATE ms_attention SET at = ?, state = ?, run_id = ?, item = ?, queue = ?, reason = ?, "
+                         "cleared_at = ?, cleared_by = ? WHERE id = ?", [*vals, p_int(mkey_id(a["mkey"]))])
+        else:
+            self.execute("INSERT INTO ms_attention (id, mkey, at, state, run_id, item, queue, reason, cleared_at, "
+                         "cleared_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                         [p_int(mkey_id(a["mkey"])), p_text(a["mkey"]), *vals])
+
+    def ms_attention_clear(self, mkey: str, by: str, at: datetime) -> bool:
+        """Marks a milestone's open alert as answered. False when it had none."""
+        rows = self.query("SELECT cleared_at FROM ms_attention WHERE id = ?", [p_int(mkey_id(mkey))])
+        if not rows or rows[0]["cleared_at"] is not None:
+            return False
+        self.execute("UPDATE ms_attention SET cleared_at = ?, cleared_by = ? WHERE id = ?",
+                     [p_ts(at), p_text(fit(by, 60)), p_int(mkey_id(mkey))])
+        return True
+
+    def ms_stamps(self, mkey: str) -> dict:
+        """When the milestone's steps were recorded, for the times beside the pages' tags: `opened`, `landed`
+        and `closed` (the latest of each), and per stage its first `started` and `landed`. A stage recorded
+        landed and then un-landed has no landed time."""
+        rows = self.query("SELECT at, kind, stage FROM ms_event WHERE mkey = ? ORDER BY id", [p_text(mkey)])
+        out: dict = {"opened": None, "landed": None, "closed": None, "stages": {}}
+        for r in rows:
+            k, sid = r["kind"], r["stage"]
+            if k in ("opened", "landed", "closed"):
+                out[k] = r["at"]
+            elif k in ("stage-started", "stage-landed", "stage-unlanded") and sid:
+                st = out["stages"].setdefault(sid, {"started": None, "landed": None})
+                if k == "stage-started":
+                    st["started"] = st["started"] or r["at"]
+                elif k == "stage-landed":
+                    st["landed"] = st["landed"] or r["at"]
+                else:
+                    st["landed"] = None
+        return out
+
     def ms_session_put(self, s_: dict) -> None:
         nul = lambda v: (kwp.T_INT64, 0, None) if v is None else p_int(v)
         if self.query("SELECT id FROM ms_session WHERE id = ?", [p_int(s_["id"])]):
@@ -851,3 +975,190 @@ class Store:
         rows = self._in_snap("text_chunk", snap, "part, body", "owner = ?", [p_text(owner)], order="part")
         return "".join(r["body"] for r in rows)
 
+
+    # -- projects, their repositories and skills (runner/projects.py) --------
+
+    def has_projects(self) -> bool:
+        return True
+
+    def project_rows(self) -> list[dict]:
+        return self.query("SELECT * FROM project ORDER BY id")
+
+    def project_insert(self, p: dict) -> None:
+        self.execute("INSERT INTO project (id, key, name, slot, created_at, goal, autopilot, ap_model, ap_every, "
+                     "ap_note, ap_tick_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                     [p_int(p["id"]), p_text(p["key"]), p_text(fit(p["name"], 120)), p_int(p["slot"], kwp.T_INT32),
+                      p_ts(p["created_at"]), p_text(fit(p.get("goal") or "", 3200)), p_text(p.get("autopilot") or "off"),
+                      p_text(p.get("ap_model")), p_int(int(p.get("ap_every") or 0), kwp.T_INT32),
+                      p_text(None), p_ts(None), p_ts(p["created_at"])])
+
+    def project_update(self, key: str, **f) -> None:
+        enc = {"name": lambda v: p_text(fit(v, 120)), "goal": lambda v: p_text(fit(v or "", 3200)),
+               "autopilot": p_text, "ap_model": p_text, "ap_every": lambda v: p_int(int(v), kwp.T_INT32),
+               "ap_note": lambda v: p_text(None if v is None else fit(v, 1000)), "ap_tick_at": p_ts,
+               "updated_at": p_ts}
+        cols = [k for k in f if k in enc]
+        if cols:
+            self.execute("UPDATE project SET " + ", ".join(f"{c} = ?" for c in cols) + " WHERE key = ?",
+                         [enc[c](f[c]) for c in cols] + [p_text(key)])
+
+    def repo_rows(self, project: Optional[str] = None) -> list[dict]:
+        if project is None:
+            return self.query("SELECT * FROM repo ORDER BY id")
+        return self.query("SELECT * FROM repo WHERE project = ? ORDER BY id", [p_text(project)])
+
+    def repo_row(self, rid: int) -> Optional[dict]:
+        rows = self.query("SELECT * FROM repo WHERE id = ?", [p_int(rid)])
+        return rows[0] if rows else None
+
+    def repo_insert(self, r: dict) -> None:
+        self.execute("INSERT INTO repo (id, project, role, name, url, branch, local_dir, scan_at, scan_error, "
+                     "added_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                     [p_int(r["id"]), p_text(r["project"]), p_text(r["role"]), p_text(r["name"]), p_text(r["url"]),
+                      p_text(r["branch"]), p_text(r.get("local_dir") or None), p_ts(None), p_text(None),
+                      p_ts(r["added_at"])])
+
+    def repo_update(self, rid: int, **f) -> None:
+        enc = {"role": p_text, "name": p_text, "url": p_text, "branch": p_text,
+               "local_dir": lambda v: p_text(v or None), "scan_at": p_ts,
+               "scan_error": lambda v: p_text(None if not v else fit(v, 500))}
+        cols = [k for k in f if k in enc]
+        if cols:
+            self.execute("UPDATE repo SET " + ", ".join(f"{c} = ?" for c in cols) + " WHERE id = ?",
+                         [enc[c](f[c]) for c in cols] + [p_int(rid)])
+
+    def repo_delete(self, rid: int) -> None:
+        for s_ in self.skill_rows(repo=rid):
+            self.skill_delete(s_["id"])
+        self.execute("DELETE FROM repo WHERE id = ?", [p_int(rid)])
+
+    def skill_rows(self, project: Optional[str] = None, repo: Optional[int] = None) -> list[dict]:
+        if repo is not None:
+            return self.query("SELECT * FROM skill WHERE repo = ? ORDER BY id", [p_int(repo)])
+        if project is not None:
+            return self.query("SELECT * FROM skill WHERE project = ? ORDER BY id", [p_text(project)])
+        return self.query("SELECT * FROM skill ORDER BY id")
+
+    def skill_row(self, sid: int) -> Optional[dict]:
+        rows = self.query("SELECT * FROM skill WHERE id = ?", [p_int(sid)])
+        return rows[0] if rows else None
+
+    def skill_insert(self, k: dict) -> None:
+        self.execute("INSERT INTO skill (id, project, repo, name, kind, descr, source, path, enabled, updated_at) "
+                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                     [p_int(k["id"]), p_text(k["project"]), p_int(k["repo"]), p_text(k["name"]), p_text(k["kind"]),
+                      p_text(fit(k.get("descr") or "", 1000)), p_text(k["source"]), p_text(k["path"]),
+                      p_bool(bool(k.get("enabled", True))), p_ts(k["updated_at"])])
+
+    def skill_update(self, sid: int, **f) -> None:
+        enc = {"descr": lambda v: p_text(fit(v or "", 1000)), "enabled": p_bool, "path": p_text,
+               "updated_at": p_ts, "kind": p_text}
+        cols = [k for k in f if k in enc]
+        if cols:
+            self.execute("UPDATE skill SET " + ", ".join(f"{c} = ?" for c in cols) + " WHERE id = ?",
+                         [enc[c](f[c]) for c in cols] + [p_int(sid)])
+
+    def skill_delete(self, sid: int) -> None:
+        self.execute("DELETE FROM skill WHERE id = ?", [p_int(sid)])
+
+    @staticmethod
+    def _setting_id(name: str) -> int:
+        return int.from_bytes(hashlib.sha256(name.encode()).digest()[:5], "big") + 1
+
+    def setting(self, name: str) -> Optional[str]:
+        rows = self.query("SELECT val FROM setting WHERE id = ?", [p_int(self._setting_id(name))])
+        return rows[0]["val"] if rows else None
+
+    def setting_put(self, name: str, val: str, at: datetime) -> None:
+        sid = self._setting_id(name)
+        if self.query("SELECT id FROM setting WHERE id = ?", [p_int(sid)]):
+            self.execute("UPDATE setting SET val = ?, updated_at = ? WHERE id = ?", [p_text(val), p_ts(at), p_int(sid)])
+        else:
+            self.execute("INSERT INTO setting (id, name, val, updated_at) VALUES (?, ?, ?, ?)",
+                         [p_int(sid), p_text(name), p_text(val), p_ts(at)])
+
+    def view(self, key: str, slot: int, first: bool) -> "ProjectStore":
+        return ProjectStore(self, key, slot, first)
+
+
+_TABLE_REF = re.compile(r"\b(FROM|INTO|UPDATE|TABLE)\s+(" + "|".join(PROJECT_TABLES) + r")\b")
+
+
+class ProjectStore(Store):
+    """One project's view of the store, on the store's own connection.
+
+    Its own tables (PROJECT_TABLES) are the store's with the project's prefix: the statement's table names
+    are rewritten on the way out, so every read and write of milestones, status, history and alerts above
+    works on the project's rows. The tables of the queues and the runs are the whole store's (a queue and
+    its worker serve every project); there the view keeps to the rows that carry its project and stamps the
+    ones it writes. The first project (slot 0) has no prefix and owns the rows that carry no project."""
+
+    def __init__(self, root: Store, key: str, slot: int, first: bool):
+        self.root, self.project_key, self.slot, self.first = root, key, int(slot), bool(first)
+        self.prefix = "" if not self.slot else f"p{self.slot}_"
+        self.host, self.port, self.timeout = root.host, root.port, root.timeout
+        self._lock = root._lock
+
+    def execute(self, sql: str, params: Optional[list] = None) -> tuple[list[dict], int]:
+        if self.prefix:
+            sql = _TABLE_REF.sub(lambda m: f"{m.group(1)} {self.prefix}{m.group(2)}", sql)
+        return self.root.execute(sql, params)
+
+    def close(self) -> None:
+        pass            # the connection is the store's
+
+    def tables(self) -> set[str]:
+        return self.root.tables()
+
+    def ensure_schema(self) -> list[str]:
+        """The project's own tables. The whole store's tables are made by the store (Store.ensure_schema)."""
+        have, made = self.root.tables(), []
+        for name in PROJECT_TABLES:
+            if self.prefix + name not in have:
+                spare = " SPARE 8" if name in self.SPARE_TABLES else ""
+                self.execute(f"CREATE TABLE {name} ({SCHEMA[name]}) BTREE{spare}")
+                made.append(self.prefix + name)
+        return made
+
+    # -- the whole store's rows that are this project's ------------------------
+
+    def _stamp(self) -> Optional[str]:
+        return None if self.first else self.project_key
+
+    def owns(self, row: Optional[dict]) -> bool:
+        if row is None:
+            return False
+        p = row.get("project")
+        return self.first if not p else p == self.project_key
+
+    def runs(self, mkey: Optional[str] = None, limit: int = 200) -> list[dict]:
+        return [r for r in self.root.runs(mkey, max(int(limit), 1) * 4) if self.owns(r)][:int(limit)]
+
+    def run(self, run_id: int) -> Optional[dict]:
+        r = self.root.run(run_id)
+        return r if self.owns(r) else None
+
+    def run_insert(self, r: dict) -> None:
+        self.root.run_insert({**r, "project": self._stamp()})
+
+    def queue_items(self, states: Optional[tuple] = None, queue: Optional[int] = None) -> list[dict]:
+        return [i for i in self.root.queue_items(states, queue) if self.owns(i)]
+
+    def queue_item(self, qid: int) -> Optional[dict]:
+        i = self.root.queue_item(qid)
+        return i if self.owns(i) else None
+
+    def queue_insert(self, q: dict) -> None:
+        self.root.queue_insert({**q, "project": self._stamp()})
+
+    def chat_messages(self) -> list[dict]:
+        return [m for m in self.root.chat_messages() if self.owns(m)]
+
+    def chat_get(self, mid: int) -> Optional[dict]:
+        m = self.root.chat_get(mid)
+        return m if self.owns(m) else None
+
+    def chat_insert(self, m: dict) -> None:
+        self.root.chat_insert(m)
+        if self._stamp():
+            self.root.chat_set_project(m["id"], self._stamp())

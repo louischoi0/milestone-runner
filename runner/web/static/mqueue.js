@@ -11,7 +11,8 @@
   f.onsubmit = function (e) {
     e.preventDefault();
     post('/api/queue/' + f.dataset.id + '/edit', {
-      model: f.model.value || null, billing: f.billing.value, note: f.note.value, auto_gate: f.auto_gate.checked
+      model: f.model.value || null, billing: f.billing.value, note: f.note.value, auto_gate: f.auto_gate.checked,
+      blocking: f.blocking.checked
     }).then(function () { location.reload(); });
   };
   var rm = f.querySelector('[data-act="remove"]');

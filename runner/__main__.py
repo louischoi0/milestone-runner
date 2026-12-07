@@ -66,7 +66,9 @@ def cmd_check(cfg, store: Store, mirror: Mirror) -> int:
     from .web.app import create_app
     import dataclasses
     app = create_app(dataclasses.replace(cfg, api_key=None, web_host="127.0.0.1"), store, None, start_sync=False)
-    html = TestClient(app).get("/").text
+    # The register checked is the first project's (RUNNER_REPO_URL): read its board, whichever project the
+    # header has chosen.
+    html = TestClient(app).get("/", headers={"X-Runner-Project": app.state.sites.first_key}).text
     cards = dict(re.findall(r'data-key="([^"]+)" data-status="([^"]+)"', html))
     for e in expected:
         if cards.get(e.key) != e.status:

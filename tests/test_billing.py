@@ -24,8 +24,25 @@ def test_subscription_blanks_the_key_variables(tmp_path):
 
 def test_api_env_comes_only_from_a_private_key_file(tmp_path):
     k = ApiKey(keyfile(tmp_path))
-    assert k.status() == {"available": True, "problem": None}
+    assert k.status() == {"available": True, "problem": None, "fallback": False}
     assert k.env("api") == {"ANTHROPIC_API_KEY": KEY, "ANTHROPIC_AUTH_TOKEN": ""}
+
+
+def test_the_fallback_key_is_slot_1_and_checked_like_the_main_one(tmp_path):
+    main = keyfile(tmp_path)
+    fb = tmp_path / "anthropic-fallback.key"
+    k = ApiKey(main, fb)
+    assert not k.has(1) and k.status()["fallback"] is False
+    with pytest.raises(ValueError):
+        k.env("api", 1)
+    other = "sk-ant-api03-" + "b" * 40
+    fb.write_text(other + "\n")
+    os.chmod(fb, 0o644)
+    assert not k.has(1)                                 # readable by others: refused like the main key
+    os.chmod(fb, 0o600)
+    assert k.has(1) and k.status()["fallback"] is True
+    assert k.env("api", 1)["ANTHROPIC_API_KEY"] == other and k.env("api")["ANTHROPIC_API_KEY"] == KEY
+    assert not ApiKey(main).has(1)
 
 
 @pytest.mark.parametrize("mode,text", [(0o644, KEY), (0o640, KEY), (0o600, "not-a-key"), (0o600, "")])

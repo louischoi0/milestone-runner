@@ -268,7 +268,7 @@ The specification as built is `docs/work-queues-and-workers.md`.
 
 | id | now reads |
 |---|---|
-| F3 | One milestone at a time **per queue**. A queue's next milestone does not start until its current one is closed, paused or abandoned; the other queue is not held. |
+| F3 | One milestone at a time **per queue**. A queue's next milestone starts when its current one's run has ended. A run that ends asking for the operator is kept on its milestone as an alert and does not hold the queue, unless its item was queued as blocking (operator, 2026-12-05; docs/work-queues-and-workers.md §3.3); the other queue is not held. |
 | N2 | One host, one active scheduler run: each queue's worker is on its own host, so a measuring milestone close still has a quiet host. |
 | N1a | Only the main process reads and writes the kdbs store. A worker reaches main over HTTP and holds no store connection. |
 | N5 | A worker shows a token of its queue, good for `/api/worker/` only; a session's `msync` shows a token derived from it, good for the milestone status API only. Neither is the web page's API key. |
@@ -318,3 +318,37 @@ With two queues the second push is rejected and the session has to merge
   branch; whether the close measurement is the milestone run's or the gate's;
   the matching change to ckdbs `docs/rules/rule-dev-branch.md`, which is the
   operator's.
+
+## 8. Projects, repositories, skills and the autopilot (2026-12-06)
+
+### 8.1 What the operator asked for [operator, 2026-12-06]
+
+- The runner is not ckdbs-only: the operator chooses the project from a dropdown in the header, a setting of
+  the whole runner.
+- A **Repos** tab: the project's main repository and its sub repositories, each named by its URL; a
+  directory on this host, when one is set, is shown under the URL.
+- Skills per repository, added and managed on that page; a repository's own skills are registered as they
+  are found.
+- The project's orchestration session (the assistant) coordinates with these skills.
+- An **autopilot**: the operator writes a goal (the furthest aim), and the orchestration session works
+  toward it with the skills: it places sessions on the workers, manages the queues and processes the
+  milestones.
+
+### 8.2 As built [CLA's design, built 2026-12-06; not deployed]
+
+| Part | What |
+|---|---|
+| Store | `project`, `repo`, `skill`, `setting` (the whole store's). A project's own tables (`PROJECT_TABLES`: the index of its main repository, its milestones' status, history, alerts, memos) are the store's with the prefix `p<slot>_`; the first project (slot 0, made at the first start from `RUNNER_REPO_URL` / `RUNNER_BRANCH`) has no prefix and keeps every row the runner had. `queue_item.project`, `run.project`, `chat_msg.project` (NULL = the first project). |
+| Scope | `runner/projects.py` `Sites`: one `Site` a project (its store view, mirror, syncer, status). A request works on the project the header chose, or on the one it names (`X-Runner-Project`: the assistant's reads, a session's msync via `RUNNER_PROJECT`). |
+| Queues | A queue and its worker serve every project; an item and a run carry their project. A page shows the chosen project's items, and `others` (the assistant's `other_projects`) what else a queue holds. The milestone-id check across queues is per project. |
+| Worker | A run of another project gets that project's repository: `RUNNER_REPO_DIR_<KEY>`, else the directory main has for it, else `~/workspaces/<name>`, else a clone made under `RUNNER_REPOS_DIR` (`~/bench-runs/orchestration/repos`); its worktree is `.claude/worktrees/wf-<id>` there, cut from the project's branch. The prompt names the integration branch and the sub repositories. |
+| Repos page | `/repos`: repositories (URL, branch, directory on this host, Rescan, Remove for a sub), their skills (on/off, View, Edit and Remove for one added here), Add a sub repository, New project. A skill found in a repository (`.claude/skills/<name>/SKILL.md`, `.claude/commands/<name>.md`) is registered on; one gone is taken out; read every 5 min from a directory here, every 30 min through a fetch otherwise. A skill added on the page is a file under `<data>/skills/`. |
+| Alerts | The bar lists every project's alerts; one of another project carries its name and switches the header when followed. |
+| Assistant | One process for every project: main hands it the next question of any project, with the project's repositories and its skills that are on (id, name, description) in the system prompt. Tools added: `board`, `project`, `skill` (one skill's text). |
+| Autopilot | The board's Autopilot panel: goal, model, every (2–60 min), "Queue with auto gate", Start/Stop. While on, main hands the assistant a tick when one is due; a tick reads the state and the skills, does `act` (allowed: `queue_add`, `queue_edit`, `queue_move`, `queue_dequeue`, `queue_requeue`, `queue_pause`, `session_prompt`, `run_prompt`, `run_interrupt`, `run_resume`, `ms_event` note, `sync_new`) and reports in the Assistant tab; `goal_done` stops it. Refused: an approval, a milestone's status, an alert (no queueing of a milestone whose alert is open), a paused queue, a run's auto gate, a stop. `auto_gate` of what it queues is the panel's setting, `blocking` is off. |
+| Publish | The first project's only (the header's Publish button is hidden for another). |
+
+Constraint: the board reads `instructions/milestones.md` and the work orders it names, in the form ckdbs
+uses, and a working session's prompt follows ckdbs's workflow-mode rules (CLAUDE.md, `docs/rules/`).
+Effect: another project's board is empty unless its repository keeps that form; its skills, its
+assistant and its autopilot work all the same, but the autopilot has no milestone to queue.

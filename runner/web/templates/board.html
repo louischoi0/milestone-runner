@@ -13,6 +13,7 @@
   <div class="badges">
     {% if m.key in qtag %}{% if qtag[m.key] == 'running' %}<span class="badge qtag run">queue · running</span>{% else %}<span class="badge qtag">queued {{ qtag[m.key] }}</span>{% endif %}{% endif %}
     {% if m.key in live_keys and qtag.get(m.key) != 'running' %}<span class="badge qtag run">session open</span>{% endif %}
+    {% if flagged is defined and m.key in flagged %}<span class="badge attn-badge">{{ 'needs you' if flagged[m.key] == 'stopped' else 'session waiting' }}</span>{% endif %}
     {% if m.eff_status in ('open','paused','written','branch-only') and m.open_items %}<span class="badge wait">{{ m.open_items }} open item{{ 's' if m.open_items != 1 }}</span>{% endif %}
     {% if m.stage_now %}<span class="badge qtag run">{{ m.stage_now }}</span>{% endif %}
     {% if m.md_differs %}<span class="badge conflict" title="the md documents say {{ m.md_status }}; the work status is kept in the runner's store">md: {{ m.md_status }}</span>{% endif %}
@@ -57,7 +58,7 @@
       {% if p and p.item %}
         — <a class="mid" href="/m/{{ p.item.mkey }}">{{ p.item.mkey }}</a> {{ p.item.state }}{% if p.item.run_id %}
         (<a href="/runs/{{ p.item.run_id }}">run {{ p.item.run_id }}</a>){% endif %}{% if p.item.requeued %}, since queued again{% endif %}.
-        <span class="muted">A failed or stopped job pauses {{ 'this queue' if scheds|length > 1 else 'the flow' }} so the next one does not start over it.{% if scheds|length > 1 %} The other queue goes on.{% endif %}</span>
+        <span class="muted">It was queued as blocking: {{ 'this queue' if scheds|length > 1 else 'the flow' }} waits for you before its next job.{% if scheds|length > 1 %} The other queues go on.{% endif %}</span>
       {% else %}
         — paused by the operator.
       {% endif %}
@@ -83,6 +84,7 @@
           <span class="pill run-{{ a.state }}">{{ a.state }}</span>
           <span class="badge">{{ 'scheduler' if a.id in sched_runs else 'go ahead' }}</span>
           {% if a.auto_gate %}<span class="badge wait">auto gate</span>{% endif %}
+          {% if sched.current and sched.current.run_id == a.id and sched.current.blocking %}<span class="badge conflict">blocking</span>{% endif %}
           <span class="badge model" title="asked for: {{ a.model or 'default' }}">{{ a.model_used or a.model or 'default' }}</span>
           <a href="/runs/{{ a.id }}">run →</a></li>
         {% endfor %}
@@ -106,6 +108,7 @@
         <li><a class="mid" href="/m/{{ i.mkey }}">{{ i.mkey }}</a> {{ titles.get(i.mkey, '')[:60] }}
           <span class="muted">· {{ 'whole milestone' if i.scope == 'ALL' else i.scope }}</span>
           {% if i.auto_gate %}<span class="badge wait">auto gate</span>{% endif %}
+          {% if i.blocking %}<span class="badge conflict">blocking</span>{% endif %}
           <span class="badge model">{{ i.model or 'default' }}</span></li>
         {% endfor %}
       </ol>
@@ -116,17 +119,56 @@
 </section>
 {% endif %}
 {% endfor %}
+{% if scheds and projects_on is defined and projects_on %}
+<section class="panel" id="autopilot" aria-labelledby="ap-title">
+  <div class="sched-head"><h2 id="ap-title">Autopilot <span class="muted">· {{ project.name }}</span></h2>
+    <span class="pill" id="ap-state">…</span>
+    <span class="muted small" id="ap-last"></span>
+    <a class="more" href="/repos">Skills →</a></div>
+  <p class="muted small">With a goal, the project's orchestration session works on its own, a tick at a time: it reads the board, the queues and the sessions, reads the project's skills, queues milestones on the workers and steers their sessions toward the goal. A milestone that asks for you, an approval a session holds, a milestone's status and a paused queue stay yours. Each tick reports in the Assistant tab below.</p>
+  <form id="ap-form" class="ap-form" autocomplete="off">
+    <label class="ap-goal">Goal <span class="muted">(the furthest aim: what done looks like)</span>
+      <textarea id="ap-goal" rows="3" maxlength="3000" placeholder="e.g. close every open WAL milestone, one queue at a time, with each close measured"></textarea></label>
+    <div class="chat-row">
+      <label class="inline-field">Model <select id="ap-model">{% for k, n in chat_models %}<option value="{{ k }}">{{ n }}</option>{% endfor %}</select></label>
+      <label class="inline-field">Every <select id="ap-every"><option value="120">2 min</option><option value="300">5 min</option><option value="600">10 min</option><option value="1800">30 min</option><option value="3600">60 min</option></select></label>
+      <label class="check" title="The work the autopilot queues runs with the auto gate on: the runner's policy answers the tool calls it can, and refuses what it must"><input type="checkbox" id="ap-gate" checked> Queue with auto gate</label>
+      <span class="muted small" id="ap-msg" role="status" aria-live="polite"></span>
+      <button type="button" id="ap-save">Save</button>
+      <button type="submit" class="primary" id="ap-go">Start</button>
+    </div>
+  </form>
+  <div class="muted small ap-note" id="ap-note"></div>
+</section>
+<script src="/static/autopilot.js" defer></script>
+{% endif %}
 {% if scheds %}
 <section class="panel" id="chat">
-  <div class="sched-head"><h2>Assistant</h2>
-    <button type="button" class="sync-btn" id="chat-clear" title="Clear: delete the whole conversation" aria-label="Clear the conversation"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/><path d="M10 11v6M14 11v6"/></svg></button></div>
+  <div class="sched-head"><h2>Prompt</h2>
+    <div class="chat-tabs" id="chat-tabs" role="tablist" aria-label="Session the prompt goes to"><button type="button" role="tab" class="on" data-target="assistant" aria-selected="true">Assistant</button></div>
+    <button type="button" class="sync-btn" id="chat-clear" title="Clear: delete the whole conversation with the assistant" aria-label="Clear the conversation"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/><path d="M10 11v6M14 11v6"/></svg></button></div>
+  <div class="chat-session" id="chat-session" hidden>
+    <a class="mid" id="cs-mkey" href="#"></a><span id="cs-scope"></span>
+    <span class="pill" id="cs-state"></span>
+    <span class="muted small" id="cs-where"></span>
+    <a id="cs-run" href="#">run →</a>
+    <span class="chat-session-act">
+      <label class="check"><input type="checkbox" id="cs-autogate"> Auto gate</label>
+      <button type="button" class="small" id="cs-interrupt" title="Interrupt the turn the session is running">Interrupt</button>
+      <button type="button" class="small danger" id="cs-stop" title="Stop the run; its session stays resumable">Stop run</button>
+    </span>
+    <div class="muted small" id="cs-outcome"></div>
+  </div>
   <div class="chat-log" id="chat-log" aria-live="polite"></div>
+  <div class="chat-log session-log" id="session-log" aria-live="polite" hidden></div>
+  <div class="chat-approvals" id="session-approvals" hidden></div>
   <form class="chat-form" id="chat-form">
-    <textarea id="chat-text" rows="2" maxlength="2000" aria-label="Message to the assistant"
+    <textarea id="chat-text" rows="2" maxlength="2000" aria-label="Prompt"
               placeholder="Ask about the queues and the milestones, or ask for a change (it asks you to confirm)"></textarea>
     <div class="chat-row">
-      <label class="inline-field">Model
+      <label class="inline-field" id="chat-model-field">Model
         <select id="chat-model" aria-label="Model">{% for k, n in chat_models %}<option value="{{ k }}"{{ ' selected' if k == chat_default }}>{{ n }}</option>{% endfor %}</select></label>
+      <label class="check" id="chat-cut-field" hidden title="Off: a session at work reads the prompt between two tool calls; nothing is cut. On: the running turn is interrupted, and the prompt starts the next one."><input type="checkbox" id="chat-cut"> Interrupt the running turn first</label>
       <span class="muted small" id="chat-msg" role="status"></span>
       <button type="submit" class="primary" id="chat-send">Send</button>
     </div>
@@ -160,7 +202,7 @@
   </div>
 </section>
 {% endif %}
-{% if scheds %}<script src="/static/board.js" defer></script><script src="/static/chat.js" defer></script>{% endif %}
+{% if scheds %}<script src="/static/board.js" defer></script><script src="/static/md.js" defer></script><script src="/static/chat.js" defer></script>{% endif %}
 <section class="summary">
   <div><b>{{ total }}</b><span>milestones</span></div>
   <div><b>{{ not_closed }}</b><span>not closed</span></div>
